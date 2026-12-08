@@ -42,8 +42,9 @@ BUILD_DATE=$TODAY
 EOF
 echo "Updated VERSION -> $TAG (build $NEW_BUILD, $TODAY)"
 
-export PATH="$ROOT/depot_tools:$PATH"
+export PATH="$ROOT/depot_tools:$SRC/third_party/rust-toolchain/bin:$PATH"
 
+# Sync upstream Chromium tag
 cd "$SRC"
 git fetch --depth 1 origin "refs/tags/$TAG:refs/tags/$TAG"
 git checkout "refs/tags/$TAG"
@@ -51,7 +52,11 @@ git checkout "refs/tags/$TAG"
 cd "$ROOT/chromium"
 gclient sync --no-history -D
 
-# Refresh adblock filter lists and recompile filters.dat
+# Update adblock-rust to latest compatible release in Cargo.lock
+echo "==> Checking for adblock-rust crate updates..."
+cargo update -p adblock --manifest-path "$ROOT/adblock_rs/Cargo.toml"
+
+# Refresh adblock filter lists (EasyList, EasyPrivacy, AdGuard, Peter Lowe) & recompile filters.dat
 bash "$ROOT/scripts/update_filters.sh"
 
 # Rebuild TraceShield.app and verify zero-egress / adblock / WebGL invariants

@@ -40,6 +40,27 @@ jobs:
             echo "changed=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Update adblock-rust crate lockfile & verify compile
+        if: steps.check.outputs.changed == 'true'
+        id: adblock
+        run: |
+          OLD_VER="$(awk '/^name = "adblock"/{f=1} f && /^version = /{gsub(/"/,"",$3); print $3; exit}' adblock_rs/Cargo.lock)"
+          cargo update -p adblock --manifest-path adblock_rs/Cargo.toml
+          NEW_VER="$(awk '/^name = "adblock"/{f=1} f && /^version = /{gsub(/"/,"",$3); print $3; exit}' adblock_rs/Cargo.lock)"
+          cargo check --manifest-path adblock_rs/Cargo.toml --release
+          CRATES_LATEST="$(python3 -c '
+          import json, urllib.request
+          req = urllib.request.Request(
+              "https://crates.io/api/v1/crates/adblock",
+              headers={"User-Agent": "traceshield-release-bot (objectgraph.com)"},
+          )
+          data = json.loads(urllib.request.urlopen(req, timeout=20).read().decode())
+          print(data["crate"].get("max_stable_version", ""))
+          ' 2>/dev/null || true)"
+          echo "old=${OLD_VER}" >> "$GITHUB_OUTPUT"
+          echo "new=${NEW_VER}" >> "$GITHUB_OUTPUT"
+          echo "crates_latest=${CRATES_LATEST}" >> "$GITHUB_OUTPUT"
+
       - name: Open PR for new Chromium Stable release
         if: steps.check.outputs.changed == 'true'
         uses: peter-evans/create-pull-request@v7
@@ -50,5 +71,8 @@ jobs:
           body: |
             Chrome Stable for macOS updated from `${{ steps.check.outputs.current }}` to `${{ steps.check.outputs.latest }}`.
 
+            - **`adblock-rust` crate:** `${{ steps.adblock.outputs.old }}` → `${{ steps.adblock.outputs.new }}` (latest stable on crates.io: `${{ steps.adblock.outputs.crates_latest }}`)
+            - **AdGuard / EasyList / EasyPrivacy filter lists:** refreshed and recompiled automatically during the build (`scripts/update.sh`).
+
             ### Next steps
-            Merge this PR to trigger the self-hosted macOS arm64 release build (or run `./scripts/update.sh ${{ steps.check.outputs.latest }}` locally).
+            Merge this PR to trigger the macOS arm64 release build (or run `./scripts/update.sh ${{ steps.check.outputs.latest }}` locally).
