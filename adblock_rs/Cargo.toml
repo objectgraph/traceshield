@@ -1,0 +1,22 @@
+[package]
+name = "clean_adblock"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "clean_adblock"
+crate-type = ["cdylib"]
+
+[[bin]]
+name = "compile_filters"
+path = "src/bin/compile_filters.rs"
+
+[dependencies]
+adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

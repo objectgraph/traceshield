@@ -1,0 +1,40 @@
+# Clean Engine — Balanced Hardened GN Build Configuration (macOS arm64)
+# Validated against Chromium Stable 159.0.8154.59 via `gn args --list`.
+
+target_os = "mac"
+target_cpu = "arm64"
+
+# Release build with optimizations, without Google PGO profiles or debug symbols
+is_debug = false
+dcheck_always_on = false
+is_official_build = true
+chrome_pgo_phase = 0
+symbol_level = 0
+blink_symbol_level = 0
+v8_symbol_level = 0
+
+# Strip all Google branding and API keys
+is_chrome_branded = false
+use_official_google_api_keys = false
+support_external_google_api_key = false
+google_api_key = ""
+google_default_client_id = ""
+google_default_client_secret = ""
+
+# Strip high-risk & unnecessary subsystems (balanced hardened profile).
+# Note: PDFium and Print Preview live above //content and are never linked by
+# //clean_engine; leaving their //chrome-level flags at default lets V8's
+# metagen.py run its internal `gn desc` cleanly without patching upstream.
+enable_reporting = false
+enable_remoting = false
+enable_media_remoting = false
+enable_media_remoting_rpc = false
+enable_mdns = false
+enable_widevine = false
+
+# Retain core security architecture + modern web compatibility (V8 JIT + WebGL + H.264/AAC/HEVC video)
+v8_enable_sandbox = true
+use_lld = true
+proprietary_codecs = true
+ffmpeg_branding = "Chrome"
+enable_platform_hevc = true

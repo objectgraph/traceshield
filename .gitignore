@@ -1,0 +1,23 @@
+# Upstream Chromium & toolchain (synced via scripts/sync.sh, never committed)
+chromium/
+depot_tools/
+
+# Local third-party caches (Sparkle.framework fetched via scripts/fetch_sparkle.sh)
+third_party/
+
+# Build & release outputs
+dist/
+embedder/prebuilt/
+adblock_rs/target/
+
+# Downloaded / compiled adblock filter snapshots (custom.txt stays tracked)
+filters/filters.txt
+filters/filters.dat
+filters/filters.dat.meta
+filters/lists/
+filters/sources/
+
+# macOS & editor noise
+.DS_Store
+*.swp
+*.swo

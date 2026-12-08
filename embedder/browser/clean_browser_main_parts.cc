@@ -1,0 +1,118 @@
+#include "traceshield/browser/clean_browser_main_parts.h"
+
+#include <memory>
+#include <utility>
+#include <vector>
+
+#include "base/command_line.h"
+#include "base/files/file_path.h"
+#include "base/files/file_util.h"
+#include "base/memory/ref_counted_memory.h"
+#include "base/run_loop.h"
+#include "traceshield/adblock/clean_adblock_manager.h"
+#include "traceshield/browser/clean_browser_context.h"
+#include "traceshield/browser/clean_window.h"
+#include "content/public/common/url_constants.h"
+#include "net/base/filename_util.h"
+#include "net/base/module/net_module.h"
+#include "net/grit/net_resources.h"
+#include "ui/base/resource/resource_bundle.h"
+#include "ui/gfx/geometry/size.h"
+#include "url/gurl.h"
+
+namespace clean_engine {
+
+namespace {
+
+std::vector<GURL> GetStartupURLs() {
+  const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
+  const base::CommandLine::StringVector& args = cmd->GetArgs();
+  if (args.empty()) {
+    // Clean default — NEVER phones home to Google or any remote server.
+    return {GURL(url::kAboutBlankURL)};
+  }
+  std::vector<GURL> urls;
+  for (const auto& arg : args) {
+    GURL url(arg);
+    if (url.is_valid() && url.has_scheme()) {
+      urls.push_back(std::move(url));
+    } else {
+      urls.push_back(net::FilePathToFileURL(
+          base::MakeAbsoluteFilePath(base::FilePath(arg))));
+    }
+  }
+  return urls;
+}
+
+scoped_refptr<base::RefCountedMemory> NetResourceProvider(int key) {
+  if (key == IDR_DIR_HEADER_HTML) {
+    return ui::ResourceBundle::GetSharedInstance().LoadDataResourceBytes(
+        IDR_DIR_HEADER_HTML);
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+CleanBrowserMainParts::CleanBrowserMainParts() = default;
+CleanBrowserMainParts::~CleanBrowserMainParts() = default;
+
+CleanBrowserContext* CleanBrowserMainParts::off_the_record_browser_context() {
+  if (!off_the_record_browser_context_) {
+    off_the_record_browser_context_ = std::make_unique<CleanBrowserContext>(true);
+  }
+  return off_the_record_browser_context_.get();
+}
+
+void CleanBrowserMainParts::MaybeDestroyOffTheRecordContext() {
+  if (!off_the_record_browser_context_) {
+    return;
+  }
+  for (CleanWindow* win : CleanWindow::windows()) {
+    if (win->is_incognito()) {
+      return;
+    }
+  }
+  off_the_record_browser_context_.reset();
+}
+
+int CleanBrowserMainParts::PreMainMessageLoopRun() {
+  CleanAdblockManager::Get()->Initialize();
+
+  const bool start_incognito =
+      base::CommandLine::ForCurrentProcess()->HasSwitch("incognito");
+  browser_context_ = std::make_unique<CleanBrowserContext>(false);
+
+  CleanWindow::InitializePlatform();
+  net::NetModule::SetResourceProvider(NetResourceProvider);
+
+  CleanBrowserContext* initial_ctx =
+      start_incognito ? off_the_record_browser_context()
+                      : browser_context_.get();
+
+  if (base::CommandLine::ForCurrentProcess()->HasSwitch("clear-data")) {
+    CleanWindow::ClearAllDataForContext(browser_context_.get(),
+                                        base::OnceClosure());
+  }
+
+  std::vector<GURL> urls = GetStartupURLs();
+  CleanWindow* win =
+      CleanWindow::CreateNewWindow(initial_ctx, urls[0], nullptr, gfx::Size());
+  for (size_t i = 1; i < urls.size(); ++i) {
+    win->AddTab(urls[i], nullptr, /*select=*/(i == urls.size() - 1));
+  }
+  return 0;
+}
+
+void CleanBrowserMainParts::WillRunMainMessageLoop(
+    std::unique_ptr<base::RunLoop>& run_loop) {
+  CleanWindow::SetMainMessageLoopQuitClosure(run_loop->QuitClosure());
+}
+
+void CleanBrowserMainParts::PostMainMessageLoopRun() {
+  CleanWindow::Shutdown();
+  off_the_record_browser_context_.reset();
+  browser_context_.reset();
+}
+
+}  // namespace clean_engine

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>${EXECUTABLE_NAME}</string>
+	<key>CFBundleExecutable</key>
+	<string>${EXECUTABLE_NAME}</string>
+	<key>CFBundleIconFile</key>
+	<string>TraceShield</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.traceshield.app</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>${PRODUCT_NAME}</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleVersion</key>
+	<string>${TRACESHIELD_BUNDLE_VERSION}</string>
+	<key>SUFeedURL</key>
+	<string>https://static.objectgraph.com/downloads/traceshield/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>m5crDyVAYiVsLEmqu1YgPmgFamzg4YP0aPXzPD+WY2c=</string>
+	<key>SUEnableAutomaticChecks</key>
+	<false/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>LSFileQuarantineEnabled</key>
+	<true/>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>TraceShield uses Bluetooth to sign in with passkeys on your phone or tablet.</string>
+</dict>
+</plist>

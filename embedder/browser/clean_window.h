@@ -1,0 +1,206 @@
+#ifndef CLEAN_ENGINE_BROWSER_CLEAN_WINDOW_H_
+#define CLEAN_ENGINE_BROWSER_CLEAN_WINDOW_H_
+
+#include <stdint.h>
+
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "base/containers/span.h"
+#include "base/functional/callback_forward.h"
+#include "base/memory/raw_ptr.h"
+#include "base/memory/scoped_refptr.h"
+#include "content/public/browser/web_contents_delegate.h"
+#include "ui/gfx/geometry/size.h"
+#include "url/gurl.h"
+
+namespace content {
+class BrowserContext;
+class NavigationEntry;
+class Page;
+class RenderFrameHost;
+class SiteInstance;
+class WebContents;
+}  // namespace content
+
+namespace clean_engine {
+
+enum NavControl {
+  kNavBack = 1,
+  kNavForward = 2,
+  kNavReload = 3,
+  kNavStop = 4,
+};
+
+struct BlockedEntry {
+  std::string resource_type;
+  std::string url;
+};
+
+struct TabInfo {
+  std::u16string title;
+  bool is_active = false;
+  uint64_t blocked_count = 0;
+};
+
+class CleanWindow : public content::WebContentsDelegate {
+ public:
+  ~CleanWindow() override;
+
+  static void InitializePlatform();
+  static void Shutdown();
+  static void SetMainMessageLoopQuitClosure(base::OnceClosure quit_closure);
+  static bool ShouldHideToolbar();
+
+  static CleanWindow* CreateNewWindow(
+      content::BrowserContext* browser_context,
+      const GURL& url,
+      const scoped_refptr<content::SiteInstance>& site_instance,
+      const gfx::Size& initial_size);
+
+  static CleanWindow* FromWebContents(content::WebContents* web_contents);
+  static CleanWindow* ActiveWindow();
+  static base::span<const raw_ptr<CleanWindow>> windows();
+
+  // Tab management:
+  content::WebContents* AddTab(const GURL& url,
+                               const scoped_refptr<content::SiteInstance>& site_instance,
+                               bool select);
+  content::WebContents* AddNewBlankTab();
+  void SelectTab(size_t index);
+  void SelectNextTab();
+  void SelectPreviousTab();
+  void CloseTab(size_t index);
+  void CloseActiveTab();
+  size_t tab_count() const { return tabs_.size(); }
+  size_t active_tab_index() const { return active_tab_index_; }
+  bool is_incognito() const;
+  std::vector<TabInfo> GetTabInfos() const;
+
+  void LoadURL(const GURL& url);
+  void FocusAddressBar();
+  void GoBackOrForward(int offset);
+  void Reload();
+  void ReloadBypassingCache();
+  void Stop();
+  void ZoomIn();
+  void ZoomOut();
+  void ResetZoom();
+  void Close();
+
+  void ActionPerformed(int control);
+  void URLEntered(const std::string& input);
+
+  // Shield / Adblock UI state & actions:
+  void OnRequestBlocked(content::WebContents* target_contents,
+                        const GURL& url,
+                        const std::string& resource_type);
+  uint64_t page_blocked_count() const;
+  const std::vector<BlockedEntry>& blocked_entries() const;
+  std::string CurrentHost() const;
+  bool IsShieldActiveForCurrentSite() const;
+  bool IsSitePaused() const;
+  bool IsGlobalShieldEnabled() const;
+  uint64_t TotalBlockedCount() const;
+  uint64_t LoadedRuleCount() const;
+  void SetSiteShieldEnabled(bool enabled);
+  void SetGlobalShieldEnabled(bool enabled);
+  void ClearCurrentSiteData();
+  void ClearAllBrowsingData();
+  static void ClearAllDataForContext(content::BrowserContext* browser_context,
+                                     base::OnceClosure on_done);
+
+  content::WebContents* web_contents() const;
+
+  // content::WebContentsDelegate:
+  content::WebContents* OpenURLFromTab(
+      content::WebContents* source,
+      const content::OpenURLParams& params,
+      base::OnceCallback<void(content::NavigationHandle&)>
+          navigation_handle_callback) override;
+  content::WebContents* AddNewContents(
+      content::WebContents* source,
+      std::unique_ptr<content::WebContents> new_contents,
+      const GURL& target_url,
+      WindowOpenDisposition disposition,
+      const blink::mojom::WindowFeatures& window_features,
+      bool user_gesture,
+      bool* was_blocked) override;
+  void LoadingStateChanged(content::WebContents* source,
+                           bool should_show_loading_ui) override;
+  void CloseContents(content::WebContents* source) override;
+  void NavigationStateChanged(content::WebContents* source,
+                              content::InvalidateTypes changed_flags) override;
+  content::KeyboardEventProcessingResult PreHandleKeyboardEvent(
+      content::WebContents* source,
+      const input::NativeWebKeyboardEvent& event) override;
+  bool HandleKeyboardEvent(
+      content::WebContents* source,
+      const input::NativeWebKeyboardEvent& event) override;
+  void ActivateContents(content::WebContents* contents) override;
+  bool ShouldAllowRunningInsecureContent(content::WebContents* web_contents,
+                                         bool allowed_per_prefs,
+                                         const url::Origin& origin,
+                                         const GURL& resource_url) override;
+
+ private:
+  class TabObserver;
+  struct TabEntry;
+
+  explicit CleanWindow(content::BrowserContext* browser_context);
+
+  static CleanWindow* CreateFromWebContents(
+      std::unique_ptr<content::WebContents> web_contents,
+      const gfx::Size& initial_size);
+
+  content::WebContents* AddTabFromWebContents(
+      std::unique_ptr<content::WebContents> web_contents,
+      bool select);
+  TabEntry* FindTab(content::WebContents* web_contents) const;
+  std::optional<size_t> FindTabIndex(content::WebContents* web_contents) const;
+  TabEntry* ActiveTab() const;
+
+  void OnTabTitleChanged(content::WebContents* web_contents,
+                         content::NavigationEntry* entry);
+  void OnTabPrimaryPageChanged(content::WebContents* web_contents,
+                               content::Page& page);
+  void OnTabDOMContentLoaded(content::WebContents* web_contents,
+                             content::RenderFrameHost* render_frame_host);
+
+  void UpdateNavigationControls();
+  void SyncActiveTabUI();
+  void ResetTabBlockedStats(TabEntry* tab);
+
+  // Platform macOS hooks (implemented in clean_window_mac.mm):
+  static void PlatformInit();
+  static void PlatformShutdown();
+  static CleanWindow* PlatformActiveWindow();
+  void PlatformCreateWindow(const gfx::Size& initial_size);
+  gfx::Size PlatformContentSize() const;
+  void PlatformAttachTabView(content::WebContents* web_contents, bool visible);
+  void PlatformDetachTabView(content::WebContents* web_contents);
+  void PlatformSetTabViewVisible(content::WebContents* web_contents,
+                                 bool visible);
+  void PlatformUpdateTabStrip();
+  void PlatformFocusURLBar();
+  void PlatformFocusWebContents(content::WebContents* web_contents);
+  void PlatformSetURL(const GURL& url);
+  void PlatformSetTitle(const std::u16string& title);
+  void PlatformEnableControl(NavControl control, bool enabled);
+  void PlatformUpdateShieldUI();
+  void PlatformActivate(content::WebContents* contents);
+  bool PlatformPreHandleKeyboardEvent(
+      const input::NativeWebKeyboardEvent& event);
+  bool PlatformHandleKeyboardEvent(const input::NativeWebKeyboardEvent& event);
+  bool PlatformCloseWindow();
+  void PlatformCleanUp();
+
+  raw_ptr<content::BrowserContext> browser_context_;
+  std::vector<std::unique_ptr<TabEntry>> tabs_;
+  size_t active_tab_index_ = 0;
+};
+
+}  // namespace clean_engine
+
+#endif  // CLEAN_ENGINE_BROWSER_CLEAN_WINDOW_H_

@@ -1,0 +1,37 @@
+name: Build, Audit & Publish Release (macOS arm64)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "VERSION"
+      - "embedder/**"
+      - "adblock_rs/**"
+      - "config/**"
+      - "filters/custom.txt"
+      - "scripts/**"
+  workflow_dispatch:
+    inputs:
+      publish_to_r2:
+        description: "Sign, notarize, and publish to static.objectgraph.com R2"
+        type: boolean
+        default: false
+
+jobs:
+  build-and-audit:
+    # Requires a self-hosted Apple Silicon Mac runner with warm chromium/src checkout
+    # and ~/work/AWSKeys/{AuthKey_BW29UFPHJM.p8,sparkle_traceshield_ed25519.key}.
+    runs-on: [self-hosted, macOS, ARM64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sync Chromium to VERSION & refresh filters
+        run: |
+          source VERSION
+          bash scripts/update.sh "$CHROMIUM_VERSION"
+
+      - name: Sign, notarize & publish Sparkle release to R2
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_to_r2 }}
+        run: |
+          bash scripts/sign-and-notarize.sh
+          bash scripts/publish-release.sh

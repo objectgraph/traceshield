@@ -1,0 +1,947 @@
+#include "traceshield/browser/clean_window.h"
+
+#include <algorithm>
+#include <optional>
+#include <utility>
+#include <vector>
+
+#include "base/check.h"
+#include "base/command_line.h"
+#include "base/functional/callback.h"
+#include "base/functional/callback_helpers.h"
+#include "base/json/json_writer.h"
+#include "base/no_destructor.h"
+#include "base/run_loop.h"
+#include "base/strings/string_util.h"
+#include "base/strings/utf_string_conversions.h"
+#include "base/values.h"
+#include "traceshield/adblock/clean_adblock_manager.h"
+#include "traceshield/browser/clean_content_browser_client.h"
+#include "content/public/browser/browser_context.h"
+#include "content/public/browser/browsing_data_filter_builder.h"
+#include "content/public/browser/browsing_data_remover.h"
+#include "content/public/browser/host_zoom_map.h"
+#include "content/public/browser/keyboard_event_processing_result.h"
+#include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/navigation_entry.h"
+#include "content/public/browser/page.h"
+#include "content/public/browser/render_frame_host.h"
+#include "content/public/browser/render_process_host.h"
+#include "content/public/browser/renderer_preferences_util.h"
+#include "content/public/browser/site_instance.h"
+#include "content/public/browser/web_contents.h"
+#include "content/public/browser/web_contents_observer.h"
+#include "content/public/common/isolated_world_ids.h"
+#include "content/public/common/url_constants.h"
+#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
+#include "third_party/blink/public/common/page/page_zoom.h"
+#include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
+#include "third_party/blink/public/mojom/peerconnection/webrtc_ip_handling_policy.mojom-shared.h"
+#include "ui/base/page_transition_types.h"
+#include "ui/base/window_open_disposition.h"
+
+namespace clean_engine {
+
+namespace {
+
+constexpr int kDefaultWindowWidth = 1200;
+constexpr int kDefaultWindowHeight = 800;
+constexpr size_t kMaxBlockedEntriesPerPage = 60;
+constexpr int32_t kCleanAdblockIsolatedWorldId =
+    content::ISOLATED_WORLD_ID_CONTENT_END + 1;
+
+base::OnceClosure* g_quit_closure = nullptr;
+std::vector<raw_ptr<CleanWindow>>* g_windows = nullptr;
+
+bool IsBlockedScheme(const GURL& url) {
+  return url.SchemeIs("devtools") || url.SchemeIs("chrome-devtools") ||
+         url.SchemeIs("chrome");
+}
+
+void RunQuitClosure() {
+  if (!g_quit_closure) {
+    return;
+  }
+  base::OnceClosure closure = std::move(*g_quit_closure);
+  delete g_quit_closure;
+  g_quit_closure = nullptr;
+  std::move(closure).Run();
+}
+
+constexpr uint64_t kAllClearableDataTypes =
+    content::BrowsingDataRemover::DATA_TYPE_COOKIES |
+    content::BrowsingDataRemover::DATA_TYPE_CACHE |
+    content::BrowsingDataRemover::DATA_TYPE_DOM_STORAGE |
+    content::BrowsingDataRemover::DATA_TYPE_PRIVACY_SANDBOX |
+    content::BrowsingDataRemover::DATA_TYPE_DEVICE_BOUND_SESSIONS |
+    content::BrowsingDataRemover::DATA_TYPE_PREFETCH_CACHE |
+    content::BrowsingDataRemover::DATA_TYPE_PRERENDER_CACHE |
+    content::BrowsingDataRemover::DATA_TYPE_DECLARATIVE_PERFORMANCE_OBSERVER;
+
+constexpr uint64_t kAllOriginTypes =
+    content::BrowsingDataRemover::ORIGIN_TYPE_UNPROTECTED_WEB |
+    content::BrowsingDataRemover::ORIGIN_TYPE_PROTECTED_WEB;
+
+class SelfDeletingRemovalObserver
+    : public content::BrowsingDataRemover::Observer {
+ public:
+  SelfDeletingRemovalObserver(content::BrowsingDataRemover* remover,
+                              base::OnceClosure callback)
+      : remover_(remover), callback_(std::move(callback)) {
+    remover_->AddObserver(this);
+  }
+
+  ~SelfDeletingRemovalObserver() override {
+    if (remover_) {
+      remover_->RemoveObserver(this);
+    }
+  }
+
+  void OnBrowsingDataRemoverDone(uint64_t failed_data_types) override {
+    base::OnceClosure cb = std::move(callback_);
+    delete this;
+    if (cb) {
+      std::move(cb).Run();
+    }
+  }
+
+ private:
+  raw_ptr<content::BrowsingDataRemover> remover_;
+  base::OnceClosure callback_;
+};
+
+}  // namespace
+
+class CleanWindow::TabObserver : public content::WebContentsObserver {
+ public:
+  TabObserver(CleanWindow* owner, content::WebContents* web_contents)
+      : content::WebContentsObserver(web_contents), owner_(owner) {}
+
+  void TitleWasSet(content::NavigationEntry* entry) override {
+    owner_->OnTabTitleChanged(web_contents(), entry);
+  }
+
+  void PrimaryPageChanged(content::Page& page) override {
+    owner_->OnTabPrimaryPageChanged(web_contents(), page);
+  }
+
+  void DOMContentLoaded(content::RenderFrameHost* render_frame_host) override {
+    owner_->OnTabDOMContentLoaded(web_contents(), render_frame_host);
+  }
+
+ private:
+  raw_ptr<CleanWindow> owner_;
+};
+
+struct CleanWindow::TabEntry {
+  std::unique_ptr<content::WebContents> web_contents;
+  std::unique_ptr<TabObserver> observer;
+  uint64_t blocked_count = 0;
+  std::vector<BlockedEntry> blocked_entries;
+  std::u16string title;
+};
+
+CleanWindow::CleanWindow(content::BrowserContext* browser_context)
+    : browser_context_(browser_context) {
+  if (!g_windows) {
+    g_windows = new std::vector<raw_ptr<CleanWindow>>();
+  }
+  g_windows->push_back(this);
+}
+
+CleanWindow::~CleanWindow() {
+  const bool was_incognito = is_incognito();
+  for (auto& tab : tabs_) {
+    if (tab && tab->web_contents) {
+      PlatformDetachTabView(tab->web_contents.get());
+      tab->observer.reset();
+      tab->web_contents->SetDelegate(nullptr);
+    }
+  }
+  tabs_.clear();
+
+  PlatformCleanUp();
+
+  CHECK(g_windows);
+  std::erase(*g_windows, this);
+  if (g_windows->empty()) {
+    delete g_windows;
+    g_windows = nullptr;
+  }
+
+  if (was_incognito) {
+    if (auto* client = CleanContentBrowserClient::Get()) {
+      client->MaybeDestroyOffTheRecordContext();
+    }
+  }
+
+  if (windows().empty()) {
+    RunQuitClosure();
+  }
+}
+
+bool CleanWindow::is_incognito() const {
+  return browser_context_ && browser_context_->IsOffTheRecord();
+}
+
+// static
+void CleanWindow::InitializePlatform() {
+  PlatformInit();
+}
+
+// static
+void CleanWindow::Shutdown() {
+  while (!windows().empty()) {
+    windows().back()->Close();
+  }
+  PlatformShutdown();
+
+  for (auto it = content::RenderProcessHost::AllHostsIterator(); !it.IsAtEnd();
+       it.Advance()) {
+    it.GetCurrentValue()->DisableRefCounts();
+  }
+  RunQuitClosure();
+  base::RunLoop().RunUntilIdle();
+}
+
+// static
+void CleanWindow::SetMainMessageLoopQuitClosure(
+    base::OnceClosure quit_closure) {
+  delete g_quit_closure;
+  g_quit_closure =
+      quit_closure ? new base::OnceClosure(std::move(quit_closure)) : nullptr;
+}
+
+// static
+bool CleanWindow::ShouldHideToolbar() {
+  return base::CommandLine::ForCurrentProcess()->HasSwitch("hide-toolbar");
+}
+
+// static
+base::span<const raw_ptr<CleanWindow>> CleanWindow::windows() {
+  if (!g_windows) {
+    return {};
+  }
+  return *g_windows;
+}
+
+// static
+CleanWindow* CleanWindow::FromWebContents(content::WebContents* web_contents) {
+  if (!web_contents) {
+    return nullptr;
+  }
+  for (CleanWindow* win : windows()) {
+    if (win->FindTab(web_contents)) {
+      return win;
+    }
+  }
+  return nullptr;
+}
+
+// static
+CleanWindow* CleanWindow::ActiveWindow() {
+  if (CleanWindow* win = PlatformActiveWindow()) {
+    return win;
+  }
+  auto wins = windows();
+  return wins.empty() ? nullptr : wins.back().get();
+}
+
+// static
+CleanWindow* CleanWindow::CreateFromWebContents(
+    std::unique_ptr<content::WebContents> web_contents,
+    const gfx::Size& initial_size) {
+  gfx::Size size = initial_size.IsEmpty()
+                       ? gfx::Size(kDefaultWindowWidth, kDefaultWindowHeight)
+                       : initial_size;
+  CleanWindow* win = new CleanWindow(web_contents->GetBrowserContext());
+  win->PlatformCreateWindow(size);
+  win->AddTabFromWebContents(std::move(web_contents), /*select=*/true);
+  return win;
+}
+
+// static
+CleanWindow* CleanWindow::CreateNewWindow(
+    content::BrowserContext* browser_context,
+    const GURL& url,
+    const scoped_refptr<content::SiteInstance>& site_instance,
+    const gfx::Size& initial_size) {
+  content::WebContents::CreateParams create_params(browser_context,
+                                                   site_instance);
+  std::unique_ptr<content::WebContents> web_contents =
+      content::WebContents::Create(create_params);
+  CleanWindow* win =
+      CreateFromWebContents(std::move(web_contents), initial_size);
+  if (url.is_valid() && !IsBlockedScheme(url)) {
+    win->LoadURL(url);
+  }
+  return win;
+}
+
+content::WebContents* CleanWindow::AddTabFromWebContents(
+    std::unique_ptr<content::WebContents> web_contents,
+    bool select) {
+  web_contents->SetDelegate(this);
+  auto* renderer_prefs = web_contents->GetMutableRendererPrefs();
+  content::UpdateFontRendererPreferencesFromSystemSettings(renderer_prefs);
+  // Prevent WebRTC from enumerating local interfaces or bypassing proxies via UDP.
+  renderer_prefs->webrtc_ip_handling_policy =
+      blink::mojom::WebRtcIpHandlingPolicy::kDisableNonProxiedUdp;
+  web_contents->SyncRendererPrefs();
+
+  auto entry = std::make_unique<TabEntry>();
+  content::WebContents* raw_wc = web_contents.get();
+  entry->observer = std::make_unique<TabObserver>(this, raw_wc);
+  entry->title = raw_wc->GetTitle();
+  entry->web_contents = std::move(web_contents);
+
+  const size_t new_index = tabs_.size();
+  tabs_.push_back(std::move(entry));
+
+  const bool should_show = select || tabs_.size() == 1;
+  PlatformAttachTabView(raw_wc, should_show);
+
+  if (should_show) {
+    SelectTab(new_index);
+  } else {
+    raw_wc->WasHidden();
+    PlatformUpdateTabStrip();
+  }
+  return raw_wc;
+}
+
+content::WebContents* CleanWindow::AddTab(
+    const GURL& url,
+    const scoped_refptr<content::SiteInstance>& site_instance,
+    bool select) {
+  content::WebContents::CreateParams create_params(browser_context_,
+                                                   site_instance);
+  std::unique_ptr<content::WebContents> wc =
+      content::WebContents::Create(create_params);
+  content::WebContents* raw_wc = AddTabFromWebContents(std::move(wc), select);
+  if (url.is_valid() && !IsBlockedScheme(url)) {
+    content::NavigationController::LoadURLParams params(url);
+    params.transition_type = ui::PageTransitionFromInt(
+        ui::PAGE_TRANSITION_TYPED | ui::PAGE_TRANSITION_FROM_ADDRESS_BAR);
+    raw_wc->GetController().LoadURLWithParams(params);
+    if (select) {
+      PlatformFocusWebContents(raw_wc);
+    }
+  }
+  return raw_wc;
+}
+
+content::WebContents* CleanWindow::AddNewBlankTab() {
+  content::WebContents* wc = AddTab(GURL(), nullptr, /*select=*/true);
+  PlatformSetURL(GURL());
+  PlatformFocusURLBar();
+  return wc;
+}
+
+void CleanWindow::SelectTab(size_t index) {
+  if (index >= tabs_.size()) {
+    return;
+  }
+  active_tab_index_ = index;
+  for (size_t i = 0; i < tabs_.size(); ++i) {
+    if (i == index) {
+      continue;
+    }
+    content::WebContents* wc = tabs_[i]->web_contents.get();
+    PlatformSetTabViewVisible(wc, false);
+    wc->WasHidden();
+  }
+  content::WebContents* active_wc = tabs_[index]->web_contents.get();
+  PlatformSetTabViewVisible(active_wc, true);
+  active_wc->WasShown();
+  SyncActiveTabUI();
+  PlatformFocusWebContents(active_wc);
+}
+
+void CleanWindow::SelectNextTab() {
+  if (tabs_.size() > 1) {
+    SelectTab((active_tab_index_ + 1) % tabs_.size());
+  }
+}
+
+void CleanWindow::SelectPreviousTab() {
+  if (tabs_.size() > 1) {
+    SelectTab((active_tab_index_ + tabs_.size() - 1) % tabs_.size());
+  }
+}
+
+void CleanWindow::CloseTab(size_t index) {
+  if (index >= tabs_.size()) {
+    return;
+  }
+  if (tabs_.size() == 1) {
+    Close();
+    return;
+  }
+
+  std::unique_ptr<TabEntry> closing = std::move(tabs_[index]);
+  tabs_.erase(tabs_.begin() + static_cast<ptrdiff_t>(index));
+
+  if (closing && closing->web_contents) {
+    PlatformDetachTabView(closing->web_contents.get());
+    closing->observer.reset();
+    closing->web_contents->SetDelegate(nullptr);
+    closing->web_contents.reset();
+  }
+
+  if (active_tab_index_ >= tabs_.size()) {
+    active_tab_index_ = tabs_.size() - 1;
+  } else if (index < active_tab_index_) {
+    --active_tab_index_;
+  }
+  SelectTab(active_tab_index_);
+}
+
+void CleanWindow::CloseActiveTab() {
+  CloseTab(active_tab_index_);
+}
+
+std::vector<TabInfo> CleanWindow::GetTabInfos() const {
+  std::vector<TabInfo> out;
+  out.reserve(tabs_.size());
+  for (size_t i = 0; i < tabs_.size(); ++i) {
+    const TabEntry* tab = tabs_[i].get();
+    std::u16string label = tab->title;
+    if (label.empty() && tab->web_contents) {
+      const GURL& url = tab->web_contents->GetVisibleURL();
+      if (url.is_valid() && !url.host().empty()) {
+        label = base::UTF8ToUTF16(url.host());
+      } else {
+        label = u"New Tab";
+      }
+    }
+    out.push_back({std::move(label), i == active_tab_index_, tab->blocked_count});
+  }
+  return out;
+}
+
+CleanWindow::TabEntry* CleanWindow::ActiveTab() const {
+  if (tabs_.empty() || active_tab_index_ >= tabs_.size()) {
+    return nullptr;
+  }
+  return tabs_[active_tab_index_].get();
+}
+
+CleanWindow::TabEntry* CleanWindow::FindTab(
+    content::WebContents* target) const {
+  for (const auto& tab : tabs_) {
+    if (tab->web_contents.get() == target) {
+      return tab.get();
+    }
+  }
+  return nullptr;
+}
+
+std::optional<size_t> CleanWindow::FindTabIndex(
+    content::WebContents* target) const {
+  for (size_t i = 0; i < tabs_.size(); ++i) {
+    if (tabs_[i]->web_contents.get() == target) {
+      return i;
+    }
+  }
+  return std::nullopt;
+}
+
+content::WebContents* CleanWindow::web_contents() const {
+  TabEntry* tab = ActiveTab();
+  return tab ? tab->web_contents.get() : nullptr;
+}
+
+void CleanWindow::SyncActiveTabUI() {
+  TabEntry* tab = ActiveTab();
+  if (!tab || !tab->web_contents) {
+    return;
+  }
+  PlatformSetURL(tab->web_contents->GetVisibleURL());
+  PlatformSetTitle(tab->title);
+  UpdateNavigationControls();
+  PlatformUpdateShieldUI();
+  PlatformUpdateTabStrip();
+}
+
+void CleanWindow::LoadURL(const GURL& url) {
+  content::WebContents* wc = web_contents();
+  if (!wc || !url.is_valid() || IsBlockedScheme(url)) {
+    return;
+  }
+  PlatformFocusWebContents(wc);
+  content::NavigationController::LoadURLParams params(url);
+  params.transition_type = ui::PageTransitionFromInt(
+      ui::PAGE_TRANSITION_TYPED | ui::PAGE_TRANSITION_FROM_ADDRESS_BAR);
+  wc->GetController().LoadURLWithParams(params);
+  PlatformSetURL(url);
+}
+
+void CleanWindow::FocusAddressBar() {
+  PlatformFocusURLBar();
+}
+
+void CleanWindow::GoBackOrForward(int offset) {
+  content::WebContents* wc = web_contents();
+  if (!wc) {
+    return;
+  }
+  content::NavigationController& controller = wc->GetController();
+  if (offset == -1) {
+    if (controller.CanGoBack()) {
+      controller.GoBack();
+    }
+  } else if (offset == 1) {
+    if (controller.CanGoForward()) {
+      controller.GoForward();
+    }
+  } else if (controller.CanGoToOffset(offset)) {
+    controller.GoToOffset(offset);
+  }
+  PlatformFocusWebContents(wc);
+}
+
+void CleanWindow::Reload() {
+  if (content::WebContents* wc = web_contents()) {
+    wc->GetController().Reload(content::ReloadType::NORMAL, false);
+    wc->Focus();
+  }
+}
+
+void CleanWindow::ReloadBypassingCache() {
+  if (content::WebContents* wc = web_contents()) {
+    wc->GetController().Reload(content::ReloadType::BYPASSING_CACHE, false);
+    wc->Focus();
+  }
+}
+
+void CleanWindow::Stop() {
+  if (content::WebContents* wc = web_contents()) {
+    wc->Stop();
+    wc->Focus();
+  }
+}
+
+void CleanWindow::ZoomIn() {
+  if (content::WebContents* wc = web_contents()) {
+    double level = content::HostZoomMap::GetZoomLevel(wc);
+    double next = std::min(level + 0.5, blink::ZoomFactorToZoomLevel(3.0));
+    content::HostZoomMap::SetZoomLevel(wc, next);
+  }
+}
+
+void CleanWindow::ZoomOut() {
+  if (content::WebContents* wc = web_contents()) {
+    double level = content::HostZoomMap::GetZoomLevel(wc);
+    double next = std::max(level - 0.5, blink::ZoomFactorToZoomLevel(0.5));
+    content::HostZoomMap::SetZoomLevel(wc, next);
+  }
+}
+
+void CleanWindow::ResetZoom() {
+  if (content::WebContents* wc = web_contents()) {
+    content::HostZoomMap::SetZoomLevel(wc, 0.0);
+  }
+}
+
+void CleanWindow::Close() {
+  if (!PlatformCloseWindow()) {
+    delete this;
+  }
+}
+
+void CleanWindow::ActionPerformed(int control) {
+  switch (control) {
+    case kNavBack:
+      GoBackOrForward(-1);
+      break;
+    case kNavForward:
+      GoBackOrForward(1);
+      break;
+    case kNavReload:
+      Reload();
+      break;
+    case kNavStop:
+      Stop();
+      break;
+    default:
+      break;
+  }
+}
+
+void CleanWindow::URLEntered(const std::string& raw_input) {
+  std::string trimmed;
+  base::TrimWhitespaceASCII(raw_input, base::TRIM_ALL, &trimmed);
+  if (trimmed.empty()) {
+    return;
+  }
+
+  // Strictly interpret as a URL; NEVER forward bare text to a search engine.
+  GURL url(trimmed);
+  if (!url.has_scheme()) {
+    if (base::StartsWith(trimmed, "localhost") ||
+        base::StartsWith(trimmed, "127.0.0.1") ||
+        base::StartsWith(trimmed, "[::1]")) {
+      url = GURL("http://" + trimmed);
+    } else {
+      url = GURL("https://" + trimmed);
+    }
+  }
+  if (url.is_valid() && !IsBlockedScheme(url)) {
+    LoadURL(url);
+  }
+}
+
+void CleanWindow::OnRequestBlocked(content::WebContents* target_contents,
+                                   const GURL& url,
+                                   const std::string& resource_type) {
+  TabEntry* tab = FindTab(target_contents);
+  if (!tab) {
+    tab = ActiveTab();
+  }
+  if (!tab) {
+    return;
+  }
+  ++tab->blocked_count;
+  if (tab->blocked_entries.size() >= kMaxBlockedEntriesPerPage) {
+    tab->blocked_entries.erase(tab->blocked_entries.begin());
+  }
+  tab->blocked_entries.push_back({resource_type, url.spec()});
+  if (tab == ActiveTab()) {
+    PlatformUpdateShieldUI();
+  }
+}
+
+void CleanWindow::ResetTabBlockedStats(TabEntry* tab) {
+  if (!tab) {
+    return;
+  }
+  tab->blocked_count = 0;
+  tab->blocked_entries.clear();
+  if (tab == ActiveTab()) {
+    PlatformUpdateShieldUI();
+  }
+}
+
+uint64_t CleanWindow::page_blocked_count() const {
+  TabEntry* tab = ActiveTab();
+  return tab ? tab->blocked_count : 0;
+}
+
+const std::vector<BlockedEntry>& CleanWindow::blocked_entries() const {
+  static const base::NoDestructor<std::vector<BlockedEntry>> kEmpty;
+  TabEntry* tab = ActiveTab();
+  return tab ? tab->blocked_entries : *kEmpty;
+}
+
+std::string CleanWindow::CurrentHost() const {
+  content::WebContents* wc = web_contents();
+  if (!wc) {
+    return {};
+  }
+  const GURL& url = wc->GetVisibleURL();
+  return url.is_valid() ? std::string(url.host()) : std::string();
+}
+
+bool CleanWindow::IsShieldActiveForCurrentSite() const {
+  content::WebContents* wc = web_contents();
+  if (!wc) {
+    return CleanAdblockManager::Get()->IsGlobalEnabled();
+  }
+  return CleanAdblockManager::Get()->IsActiveForUrl(wc->GetVisibleURL());
+}
+
+bool CleanWindow::IsSitePaused() const {
+  return CleanAdblockManager::Get()->IsHostPaused(CurrentHost());
+}
+
+bool CleanWindow::IsGlobalShieldEnabled() const {
+  return CleanAdblockManager::Get()->IsGlobalEnabled();
+}
+
+uint64_t CleanWindow::TotalBlockedCount() const {
+  return CleanAdblockManager::Get()->total_blocked();
+}
+
+uint64_t CleanWindow::LoadedRuleCount() const {
+  return CleanAdblockManager::Get()->rule_count();
+}
+
+void CleanWindow::SetSiteShieldEnabled(bool enabled) {
+  std::string host = CurrentHost();
+  if (!host.empty()) {
+    CleanAdblockManager::Get()->SetHostPaused(host, !enabled);
+    ResetTabBlockedStats(ActiveTab());
+    Reload();
+  } else {
+    PlatformUpdateShieldUI();
+  }
+}
+
+void CleanWindow::SetGlobalShieldEnabled(bool enabled) {
+  CleanAdblockManager::Get()->SetGlobalEnabled(enabled);
+  for (CleanWindow* win : windows()) {
+    win->ResetTabBlockedStats(win->ActiveTab());
+    win->Reload();
+  }
+}
+
+// static
+void CleanWindow::ClearAllDataForContext(
+    content::BrowserContext* browser_context,
+    base::OnceClosure on_done) {
+  if (!browser_context) {
+    if (on_done) {
+      std::move(on_done).Run();
+    }
+    return;
+  }
+  content::BrowsingDataRemover* remover =
+      browser_context->GetBrowsingDataRemover();
+  auto* observer =
+      new SelfDeletingRemovalObserver(remover, std::move(on_done));
+  remover->RemoveAndReply(base::Time(), base::Time::Max(),
+                          kAllClearableDataTypes, kAllOriginTypes, observer);
+}
+
+void CleanWindow::ClearCurrentSiteData() {
+  content::WebContents* wc = web_contents();
+  if (!browser_context_ || !wc) {
+    return;
+  }
+  const GURL url = wc->GetVisibleURL();
+  if (!url.is_valid() || url.host().empty()) {
+    return;
+  }
+
+  auto filter = content::BrowsingDataFilterBuilder::Create(
+      content::BrowsingDataFilterBuilder::Mode::kDelete);
+  filter->AddOrigin(url::Origin::Create(url));
+  std::string domain =
+      net::registry_controlled_domains::GetDomainAndRegistry(
+          url, net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES);
+  if (!domain.empty()) {
+    filter->AddRegisterableDomain(domain);
+  } else {
+    filter->AddRegisterableDomain(std::string(url.host()));
+  }
+
+  base::WeakPtr<content::WebContents> weak_wc = wc->GetWeakPtr();
+  content::BrowsingDataRemover* remover =
+      browser_context_->GetBrowsingDataRemover();
+  auto* observer = new SelfDeletingRemovalObserver(
+      remover, base::BindOnce(
+                   [](base::WeakPtr<content::WebContents> target) {
+                     if (target) {
+                       if (CleanWindow* w =
+                               CleanWindow::FromWebContents(target.get())) {
+                         w->Reload();
+                       }
+                     }
+                   },
+                   weak_wc));
+  remover->RemoveWithFilterAndReply(base::Time(), base::Time::Max(),
+                                    kAllClearableDataTypes, kAllOriginTypes,
+                                    std::move(filter), observer);
+}
+
+void CleanWindow::ClearAllBrowsingData() {
+  base::WeakPtr<content::WebContents> weak_wc =
+      web_contents() ? web_contents()->GetWeakPtr() : nullptr;
+  ClearAllDataForContext(
+      browser_context_,
+      base::BindOnce(
+          [](base::WeakPtr<content::WebContents> target) {
+            if (target) {
+              if (CleanWindow* w = CleanWindow::FromWebContents(target.get())) {
+                w->Reload();
+              }
+            }
+          },
+          weak_wc));
+}
+
+void CleanWindow::UpdateNavigationControls() {
+  content::WebContents* wc = web_contents();
+  if (!wc) {
+    return;
+  }
+  PlatformEnableControl(kNavBack, wc->GetController().CanGoBack());
+  PlatformEnableControl(kNavForward, wc->GetController().CanGoForward());
+  PlatformEnableControl(kNavStop, wc->IsLoading());
+}
+
+content::WebContents* CleanWindow::OpenURLFromTab(
+    content::WebContents* source,
+    const content::OpenURLParams& params,
+    base::OnceCallback<void(content::NavigationHandle&)>
+        navigation_handle_callback) {
+  if (IsBlockedScheme(params.url)) {
+    return nullptr;
+  }
+  if (params.disposition == WindowOpenDisposition::kCurrentTab) {
+    base::WeakPtr<content::NavigationHandle> handle =
+        source->GetController().LoadURLWithParams(
+            content::NavigationController::LoadURLParams(params));
+    if (navigation_handle_callback && handle) {
+      std::move(navigation_handle_callback).Run(*handle);
+    }
+    return source;
+  }
+  if (params.disposition == WindowOpenDisposition::kNewWindow ||
+      params.disposition == WindowOpenDisposition::kNewPopup) {
+    CleanWindow* win = CreateNewWindow(source->GetBrowserContext(), params.url,
+                                       params.source_site_instance, gfx::Size());
+    return win->web_contents();
+  }
+  // Open foreground / background tab links inside the same window.
+  bool select =
+      (params.disposition != WindowOpenDisposition::kNewBackgroundTab);
+  return AddTab(params.url, params.source_site_instance, select);
+}
+
+content::WebContents* CleanWindow::AddNewContents(
+    content::WebContents* source,
+    std::unique_ptr<content::WebContents> new_contents,
+    const GURL& target_url,
+    WindowOpenDisposition disposition,
+    const blink::mojom::WindowFeatures& window_features,
+    bool user_gesture,
+    bool* was_blocked) {
+  if (!user_gesture || IsBlockedScheme(target_url)) {
+    if (was_blocked) {
+      *was_blocked = true;
+    }
+    return nullptr;
+  }
+  if (disposition == WindowOpenDisposition::kNewWindow ||
+      disposition == WindowOpenDisposition::kNewPopup) {
+    CleanWindow* win =
+        CreateFromWebContents(std::move(new_contents), gfx::Size());
+    return win->web_contents();
+  }
+  bool select = (disposition != WindowOpenDisposition::kNewBackgroundTab);
+  return AddTabFromWebContents(std::move(new_contents), select);
+}
+
+void CleanWindow::LoadingStateChanged(content::WebContents* source,
+                                      bool should_show_loading_ui) {
+  if (source == web_contents()) {
+    UpdateNavigationControls();
+  }
+}
+
+void CleanWindow::CloseContents(content::WebContents* source) {
+  if (auto idx = FindTabIndex(source)) {
+    CloseTab(*idx);
+  }
+}
+
+void CleanWindow::NavigationStateChanged(
+    content::WebContents* source,
+    content::InvalidateTypes changed_flags) {
+  if (source == web_contents()) {
+    if (changed_flags & content::INVALIDATE_TYPE_URL) {
+      PlatformSetURL(source->GetVisibleURL());
+      PlatformUpdateShieldUI();
+    }
+    UpdateNavigationControls();
+  }
+  PlatformUpdateTabStrip();
+}
+
+content::KeyboardEventProcessingResult CleanWindow::PreHandleKeyboardEvent(
+    content::WebContents* source,
+    const input::NativeWebKeyboardEvent& event) {
+  if (PlatformPreHandleKeyboardEvent(event)) {
+    return content::KeyboardEventProcessingResult::HANDLED;
+  }
+  return content::KeyboardEventProcessingResult::NOT_HANDLED;
+}
+
+bool CleanWindow::HandleKeyboardEvent(
+    content::WebContents* source,
+    const input::NativeWebKeyboardEvent& event) {
+  return PlatformHandleKeyboardEvent(event);
+}
+
+void CleanWindow::ActivateContents(content::WebContents* contents) {
+  if (auto idx = FindTabIndex(contents)) {
+    if (*idx != active_tab_index_) {
+      SelectTab(*idx);
+    }
+  }
+  PlatformActivate(contents);
+}
+
+bool CleanWindow::ShouldAllowRunningInsecureContent(
+    content::WebContents* web_contents,
+    bool allowed_per_prefs,
+    const url::Origin& origin,
+    const GURL& resource_url) {
+  return false;
+}
+
+void CleanWindow::OnTabTitleChanged(content::WebContents* source,
+                                    content::NavigationEntry* entry) {
+  TabEntry* tab = FindTab(source);
+  if (!tab || !entry) {
+    return;
+  }
+  tab->title = entry->GetTitle();
+  if (tab == ActiveTab()) {
+    PlatformSetTitle(tab->title);
+  }
+  PlatformUpdateTabStrip();
+}
+
+void CleanWindow::OnTabPrimaryPageChanged(content::WebContents* source,
+                                          content::Page& page) {
+  TabEntry* tab = FindTab(source);
+  if (!tab) {
+    return;
+  }
+  ResetTabBlockedStats(tab);
+  if (source == web_contents()) {
+    UpdateNavigationControls();
+  }
+  PlatformUpdateTabStrip();
+}
+
+void CleanWindow::OnTabDOMContentLoaded(
+    content::WebContents* source,
+    content::RenderFrameHost* render_frame_host) {
+  if (!render_frame_host || !render_frame_host->IsRenderFrameLive()) {
+    return;
+  }
+  const GURL& url = render_frame_host->GetLastCommittedURL();
+  std::string css = CleanAdblockManager::Get()->GetCosmeticCSS(url);
+  if (css.empty()) {
+    return;
+  }
+
+  std::optional<std::string> json_css = base::WriteJson(base::Value(css));
+  if (!json_css.has_value()) {
+    return;
+  }
+
+  std::string script =
+      "(() => {"
+      "  const id = '__clean_engine_cosmetic__';"
+      "  let el = document.getElementById(id);"
+      "  if (!el) {"
+      "    el = document.createElement('style');"
+      "    el.id = id;"
+      "    (document.head || document.documentElement).appendChild(el);"
+      "  }"
+      "  el.textContent = " +
+      *json_css +
+      ";"
+      "})();";
+
+  render_frame_host->ExecuteJavaScriptInIsolatedWorld(
+      base::UTF8ToUTF16(script), base::NullCallback(),
+      kCleanAdblockIsolatedWorldId);
+}
+
+}  // namespace clean_engine
