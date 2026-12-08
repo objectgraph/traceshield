@@ -3,7 +3,10 @@
 #include <memory>
 
 #include "traceshield/app/paths_mac.h"
+#include "traceshield/browser/clean_content_browser_client.h"
 #include "traceshield/browser/clean_permission_manager.h"
+#include "base/functional/bind.h"
+#include "components/client_hints/browser/in_memory_client_hints_controller_delegate.h"
 #include "components/keyed_service/content/browser_context_dependency_manager.h"
 #include "components/keyed_service/core/simple_dependency_manager.h"
 #include "components/keyed_service/core/simple_factory_key.h"
@@ -88,7 +91,14 @@ CleanBrowserContext::GetReduceAcceptLanguageControllerDelegate() {
 
 content::ClientHintsControllerDelegate*
 CleanBrowserContext::GetClientHintsControllerDelegate() {
-  return nullptr;
+  if (!client_hints_delegate_) {
+    client_hints_delegate_ =
+        std::make_unique<client_hints::InMemoryClientHintsControllerDelegate>(
+            /*network_quality_tracker=*/nullptr,
+            base::BindRepeating([](const GURL&) { return true; }),
+            CleanContentBrowserClient::Get()->GetUserAgentMetadata());
+  }
+  return client_hints_delegate_.get();
 }
 
 content::BackgroundFetchDelegate*

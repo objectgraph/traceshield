@@ -8,6 +8,10 @@
 
 class SimpleFactoryKey;
 
+namespace client_hints {
+class InMemoryClientHintsControllerDelegate;
+}
+
 namespace clean_engine {
 
 class CleanPermissionManager;
@@ -48,6 +52,8 @@ class CleanBrowserContext : public content::BrowserContext {
   base::FilePath path_;
   std::unique_ptr<SimpleFactoryKey> key_;
   std::unique_ptr<CleanPermissionManager> permission_manager_;
+  std::unique_ptr<client_hints::InMemoryClientHintsControllerDelegate>
+      client_hints_delegate_;
 };
 
 }  // namespace clean_engine

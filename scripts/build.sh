@@ -56,6 +56,13 @@ cd "$SRC"
 gn gen "$OUT_DIR" --root-target="//traceshield" --root-pattern="//traceshield:*"
 autoninja -C "$OUT_DIR" traceshield
 
+# Stamp monotonically increasing CFBundleVersion (<build>.<patch>.<BUILD_NUMBER>)
+# so Sparkle 2 recognizes same-Chromium rebuilds and generates binary .delta patches.
+BUILD_PATCH="$(echo "$CHROMIUM_VERSION" | awk -F. '{print $3"."$4}')"
+APP_PLIST="$SRC/$OUT_DIR/TraceShield.app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_PATCH}.${BUILD_NUMBER}" "$APP_PLIST"
+echo "Stamped CFBundleVersion = ${BUILD_PATCH}.${BUILD_NUMBER}"
+
 # Bundle Sparkle.framework (Sparkle 2) into TraceShield.app/Contents/Frameworks/
 # if available locally (keeps Git repo tiny and zero-binary).
 SPARKLE_SRC=""

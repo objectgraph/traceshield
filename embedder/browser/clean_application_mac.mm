@@ -169,6 +169,28 @@
   clean_engine::CleanUpdater::CheckForUpdates();
 }
 
+- (IBAction)toggleBookmark:(id)sender {
+  if (clean_engine::CleanWindow* win = clean_engine::CleanWindow::ActiveWindow()) {
+    win->ToggleBookmarkForActiveTab();
+  }
+}
+
+- (IBAction)toggleBookmarksBar:(id)sender {
+  if (clean_engine::CleanWindow* win = clean_engine::CleanWindow::ActiveWindow()) {
+    win->ToggleBookmarksBar();
+  }
+}
+
+- (IBAction)openBookmarkFromMenu:(id)sender {
+  NSInteger idx = [sender tag];
+  if (idx >= 0) {
+    if (clean_engine::CleanWindow* win =
+            clean_engine::CleanWindow::ActiveWindow()) {
+      win->OpenBookmark(static_cast<size_t>(idx), /*new_tab=*/false);
+    }
+  }
+}
+
 - (void)addNativeEventProcessorObserver:
     (content::NativeEventProcessorObserver*)observer {
   _observers.AddObserver(observer);

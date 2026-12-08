@@ -89,6 +89,19 @@ class CleanWindow : public content::WebContentsDelegate {
   void ResetZoom();
   void Close();
 
+  // HTML5 / tab fullscreen support:
+  bool IsTabFullscreen() const { return fullscreen_web_contents_ != nullptr; }
+  void ExitTabFullscreen();
+  void OnWindowExitedFullscreen();
+
+  // Local bookmarks:
+  void ToggleBookmarkForActiveTab();
+  bool IsActiveTabBookmarked() const;
+  void ToggleBookmarksBar();
+  void OpenBookmark(size_t index, bool new_tab);
+  void RemoveBookmark(size_t index);
+  void OnBookmarksChanged();
+
   void ActionPerformed(int control);
   void URLEntered(const std::string& input);
 
@@ -143,6 +156,14 @@ class CleanWindow : public content::WebContentsDelegate {
                                          bool allowed_per_prefs,
                                          const url::Origin& origin,
                                          const GURL& resource_url) override;
+  bool CanEnterFullscreenModeForTab(
+      content::RenderFrameHost* requesting_frame) override;
+  void EnterFullscreenModeForTab(
+      content::RenderFrameHost* requesting_frame,
+      const blink::mojom::FullscreenOptions& options) override;
+  void ExitFullscreenModeForTab(content::WebContents* web_contents) override;
+  bool IsFullscreenForTabOrPending(
+      const content::WebContents* web_contents) override;
 
  private:
   class TabObserver;
@@ -189,6 +210,8 @@ class CleanWindow : public content::WebContentsDelegate {
   void PlatformSetTitle(const std::u16string& title);
   void PlatformEnableControl(NavControl control, bool enabled);
   void PlatformUpdateShieldUI();
+  void PlatformUpdateBookmarksUI();
+  void PlatformSetTabFullscreen(bool fullscreen);
   void PlatformActivate(content::WebContents* contents);
   bool PlatformPreHandleKeyboardEvent(
       const input::NativeWebKeyboardEvent& event);
@@ -199,6 +222,8 @@ class CleanWindow : public content::WebContentsDelegate {
   raw_ptr<content::BrowserContext> browser_context_;
   std::vector<std::unique_ptr<TabEntry>> tabs_;
   size_t active_tab_index_ = 0;
+  raw_ptr<content::WebContents, DanglingUntriaged> fullscreen_web_contents_ =
+      nullptr;
 };
 
 }  // namespace clean_engine

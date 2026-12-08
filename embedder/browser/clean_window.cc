@@ -16,6 +16,7 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/values.h"
 #include "traceshield/adblock/clean_adblock_manager.h"
+#include "traceshield/browser/clean_bookmarks.h"
 #include "traceshield/browser/clean_content_browser_client.h"
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/browsing_data_filter_builder.h"
@@ -24,6 +25,7 @@
 #include "content/public/browser/keyboard_event_processing_result.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_entry.h"
+#include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/page.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_process_host.h"
@@ -36,6 +38,7 @@
 #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
 #include "third_party/blink/public/common/page/page_zoom.h"
 #include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
+#include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
 #include "third_party/blink/public/mojom/peerconnection/webrtc_ip_handling_policy.mojom-shared.h"
 #include "ui/base/page_transition_types.h"
 #include "ui/base/window_open_disposition.h"
@@ -112,10 +115,68 @@ class SelfDeletingRemovalObserver
 
 }  // namespace
 
+constexpr char kGoogleAuthCompatUA[] =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:146.0) "
+    "Gecko/20100101 Firefox/146.0";
+
+bool NeedsGoogleAuthUAQuirk(const GURL& url) {
+  if (!url.is_valid()) {
+    return false;
+  }
+  const std::string_view host = url.host();
+  if (host == "accounts.google.com") {
+    return true;
+  }
+  if ((host == "www.youtube.com" || host == "youtube.com") &&
+      url.path().starts_with("/signin")) {
+    return true;
+  }
+  return false;
+}
+
 class CleanWindow::TabObserver : public content::WebContentsObserver {
  public:
   TabObserver(CleanWindow* owner, content::WebContents* web_contents)
       : content::WebContentsObserver(web_contents), owner_(owner) {}
+
+  void DidStartNavigation(content::NavigationHandle* handle) override {
+    if (!handle->IsInPrimaryMainFrame() || handle->IsSameDocument()) {
+      return;
+    }
+    if (NeedsGoogleAuthUAQuirk(handle->GetURL())) {
+      web_contents()->SetUserAgentOverride(
+          blink::UserAgentOverride::UserAgentOnly(kGoogleAuthCompatUA),
+          /*override_in_new_tabs=*/false);
+      handle->SetIsOverridingUserAgent(true);
+      using_google_ua_quirk_ = true;
+    } else if (using_google_ua_quirk_) {
+      web_contents()->SetUserAgentOverride(blink::UserAgentOverride(),
+                                           /*override_in_new_tabs=*/false);
+      handle->SetIsOverridingUserAgent(false);
+      using_google_ua_quirk_ = false;
+    }
+  }
+
+  void DidFinishNavigation(content::NavigationHandle* handle) override {
+    if (!handle->IsInPrimaryMainFrame() || !handle->HasCommitted() ||
+        handle->IsSameDocument()) {
+      return;
+    }
+    if (handle->GetURL().host() == "accounts.google.com") {
+      if (!using_google_ua_quirk_) {
+        using_google_ua_quirk_ = true;
+        web_contents()->SetUserAgentOverride(
+            blink::UserAgentOverride::UserAgentOnly(kGoogleAuthCompatUA),
+            /*override_in_new_tabs=*/false);
+        web_contents()->GetController().Reload(content::ReloadType::NORMAL,
+                                               false);
+      }
+    } else if (using_google_ua_quirk_) {
+      web_contents()->SetUserAgentOverride(blink::UserAgentOverride(),
+                                           /*override_in_new_tabs=*/false);
+      using_google_ua_quirk_ = false;
+    }
+  }
 
   void TitleWasSet(content::NavigationEntry* entry) override {
     owner_->OnTabTitleChanged(web_contents(), entry);
@@ -131,6 +192,7 @@ class CleanWindow::TabObserver : public content::WebContentsObserver {
 
  private:
   raw_ptr<CleanWindow> owner_;
+  bool using_google_ua_quirk_ = false;
 };
 
 struct CleanWindow::TabEntry {
@@ -342,6 +404,10 @@ void CleanWindow::SelectTab(size_t index) {
   if (index >= tabs_.size()) {
     return;
   }
+  if (fullscreen_web_contents_ &&
+      tabs_[index]->web_contents.get() != fullscreen_web_contents_.get()) {
+    ExitTabFullscreen();
+  }
   active_tab_index_ = index;
   for (size_t i = 0; i < tabs_.size(); ++i) {
     if (i == index) {
@@ -383,6 +449,10 @@ void CleanWindow::CloseTab(size_t index) {
   tabs_.erase(tabs_.begin() + static_cast<ptrdiff_t>(index));
 
   if (closing && closing->web_contents) {
+    if (closing->web_contents.get() == fullscreen_web_contents_.get()) {
+      fullscreen_web_contents_ = nullptr;
+      PlatformSetTabFullscreen(false);
+    }
     PlatformDetachTabView(closing->web_contents.get());
     closing->observer.reset();
     closing->web_contents->SetDelegate(nullptr);
@@ -461,6 +531,7 @@ void CleanWindow::SyncActiveTabUI() {
   PlatformSetTitle(tab->title);
   UpdateNavigationControls();
   PlatformUpdateShieldUI();
+  PlatformUpdateBookmarksUI();
   PlatformUpdateTabStrip();
 }
 
@@ -548,6 +619,68 @@ void CleanWindow::Close() {
   if (!PlatformCloseWindow()) {
     delete this;
   }
+}
+
+void CleanWindow::ExitTabFullscreen() {
+  if (!fullscreen_web_contents_) {
+    return;
+  }
+  content::WebContents* wc = fullscreen_web_contents_;
+  fullscreen_web_contents_ = nullptr;
+  PlatformSetTabFullscreen(false);
+  wc->ExitFullscreen(/*will_cause_resize=*/true);
+}
+
+void CleanWindow::OnWindowExitedFullscreen() {
+  if (!fullscreen_web_contents_) {
+    return;
+  }
+  content::WebContents* wc = fullscreen_web_contents_;
+  fullscreen_web_contents_ = nullptr;
+  PlatformSetTabFullscreen(false);
+  wc->ExitFullscreen(/*will_cause_resize=*/false);
+}
+
+void CleanWindow::ToggleBookmarkForActiveTab() {
+  TabEntry* tab = ActiveTab();
+  if (!tab || !tab->web_contents) {
+    return;
+  }
+  const GURL& url = tab->web_contents->GetVisibleURL();
+  CleanBookmarksStore::Get()->ToggleBookmark(tab->title, url);
+}
+
+bool CleanWindow::IsActiveTabBookmarked() const {
+  content::WebContents* wc = web_contents();
+  if (!wc) {
+    return false;
+  }
+  return CleanBookmarksStore::Get()->IsBookmarked(wc->GetVisibleURL());
+}
+
+void CleanWindow::ToggleBookmarksBar() {
+  CleanBookmarksStore::Get()->ToggleBarVisible();
+}
+
+void CleanWindow::OpenBookmark(size_t index, bool new_tab) {
+  const auto& items = CleanBookmarksStore::Get()->items();
+  if (index >= items.size()) {
+    return;
+  }
+  const GURL& url = items[index].url;
+  if (new_tab) {
+    AddTab(url, nullptr, /*select=*/true);
+  } else {
+    LoadURL(url);
+  }
+}
+
+void CleanWindow::RemoveBookmark(size_t index) {
+  CleanBookmarksStore::Get()->RemoveBookmarkAt(index);
+}
+
+void CleanWindow::OnBookmarksChanged() {
+  PlatformUpdateBookmarksUI();
 }
 
 void CleanWindow::ActionPerformed(int control) {
@@ -844,6 +977,7 @@ void CleanWindow::NavigationStateChanged(
     if (changed_flags & content::INVALIDATE_TYPE_URL) {
       PlatformSetURL(source->GetVisibleURL());
       PlatformUpdateShieldUI();
+      PlatformUpdateBookmarksUI();
     }
     UpdateNavigationControls();
   }
@@ -880,6 +1014,45 @@ bool CleanWindow::ShouldAllowRunningInsecureContent(
     const url::Origin& origin,
     const GURL& resource_url) {
   return false;
+}
+
+bool CleanWindow::CanEnterFullscreenModeForTab(
+    content::RenderFrameHost* requesting_frame) {
+  if (!requesting_frame) {
+    return false;
+  }
+  content::WebContents* wc =
+      content::WebContents::FromRenderFrameHost(requesting_frame);
+  return wc && wc == web_contents();
+}
+
+void CleanWindow::EnterFullscreenModeForTab(
+    content::RenderFrameHost* requesting_frame,
+    const blink::mojom::FullscreenOptions& options) {
+  if (!requesting_frame) {
+    return;
+  }
+  content::WebContents* wc =
+      content::WebContents::FromRenderFrameHost(requesting_frame);
+  if (!wc || wc != web_contents()) {
+    return;
+  }
+  fullscreen_web_contents_ = wc;
+  PlatformSetTabFullscreen(true);
+}
+
+void CleanWindow::ExitFullscreenModeForTab(content::WebContents* web_contents) {
+  if (!fullscreen_web_contents_ ||
+      (web_contents && web_contents != fullscreen_web_contents_)) {
+    return;
+  }
+  fullscreen_web_contents_ = nullptr;
+  PlatformSetTabFullscreen(false);
+}
+
+bool CleanWindow::IsFullscreenForTabOrPending(
+    const content::WebContents* web_contents) {
+  return web_contents && web_contents == fullscreen_web_contents_;
 }
 
 void CleanWindow::OnTabTitleChanged(content::WebContents* source,

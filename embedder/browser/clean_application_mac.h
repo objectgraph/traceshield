@@ -29,6 +29,9 @@
 - (IBAction)resetZoom:(id)sender;
 - (IBAction)showAboutPanel:(id)sender;
 - (IBAction)checkForUpdates:(id)sender;
+- (IBAction)toggleBookmark:(id)sender;
+- (IBAction)toggleBookmarksBar:(id)sender;
+- (IBAction)openBookmarkFromMenu:(id)sender;
 @end
 #endif  // __OBJC__
 

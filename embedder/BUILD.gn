@@ -38,6 +38,8 @@ static_library("traceshield_lib") {
     "browser/clean_about_mac.mm",
     "browser/clean_application_mac.h",
     "browser/clean_application_mac.mm",
+    "browser/clean_bookmarks.cc",
+    "browser/clean_bookmarks.h",
     "browser/clean_browser_context.cc",
     "browser/clean_browser_context.h",
     "browser/clean_browser_main_parts.cc",
@@ -84,6 +86,7 @@ static_library("traceshield_lib") {
   deps = [
     "//base",
     "//base:i18n",
+    "//components/client_hints/browser:in_memory",
     "//components/embedder_support:user_agent",
     "//components/input",
     "//components/keyed_service/content",

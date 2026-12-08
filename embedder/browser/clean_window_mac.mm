@@ -1,3 +1,4 @@
+#include "traceshield/browser/clean_bookmarks.h"
 #include "traceshield/browser/clean_window.h"
 
 #import <Cocoa/Cocoa.h>
@@ -197,6 +198,11 @@
                       nsWindow:(NSWindow*)window;
 - (clean_engine::CleanWindow*)owner;
 - (void)toggleShieldPopover:(id)sender;
+- (void)toggleBookmarkClicked:(id)sender;
+- (void)bookmarkItemClicked:(id)sender;
+- (void)openBookmarkInNewTabClicked:(id)sender;
+- (void)copyBookmarkLinkClicked:(id)sender;
+- (void)removeBookmarkClicked:(id)sender;
 - (void)selectTabClicked:(id)sender;
 - (void)closeTabClicked:(id)sender;
 - (void)addTabClicked:(id)sender;
@@ -204,6 +210,8 @@
 
 namespace clean_engine {
 void RebuildMacTabStrip(CleanWindow* win);
+void RebuildMacBookmarksBar(CleanWindow* win);
+void LayoutMacChrome(CleanWindow* win);
 }  // namespace clean_engine
 
 @implementation CleanWindowDelegate {
@@ -244,7 +252,29 @@ void RebuildMacTabStrip(CleanWindow* win);
 
 - (void)windowDidResize:(NSNotification*)notification {
   if (_owner) {
+    clean_engine::LayoutMacChrome(_owner.get());
     clean_engine::RebuildMacTabStrip(_owner.get());
+    clean_engine::RebuildMacBookmarksBar(_owner.get());
+  }
+}
+
+- (void)windowDidEnterFullScreen:(NSNotification*)notification {
+  if (_owner) {
+    clean_engine::LayoutMacChrome(_owner.get());
+    clean_engine::RebuildMacTabStrip(_owner.get());
+    clean_engine::RebuildMacBookmarksBar(_owner.get());
+  }
+}
+
+- (void)windowDidExitFullScreen:(NSNotification*)notification {
+  if (_owner) {
+    if (_owner->IsTabFullscreen()) {
+      _owner->OnWindowExitedFullscreen();
+    } else {
+      clean_engine::LayoutMacChrome(_owner.get());
+      clean_engine::RebuildMacTabStrip(_owner.get());
+      clean_engine::RebuildMacBookmarksBar(_owner.get());
+    }
   }
 }
 
@@ -304,6 +334,49 @@ void RebuildMacTabStrip(CleanWindow* win);
   }
 }
 
+- (void)toggleBookmarkClicked:(id)sender {
+  if (_owner) {
+    _owner->ToggleBookmarkForActiveTab();
+  }
+}
+
+- (void)bookmarkItemClicked:(id)sender {
+  NSInteger idx = [sender tag];
+  if (idx < 0 || !_owner) {
+    return;
+  }
+  NSEvent* current_event = NSApp.currentEvent;
+  bool new_tab =
+      current_event &&
+      ((current_event.modifierFlags & NSEventModifierFlagCommand) != 0);
+  _owner->OpenBookmark(static_cast<size_t>(idx), new_tab);
+}
+
+- (void)openBookmarkInNewTabClicked:(id)sender {
+  NSInteger idx = [sender tag];
+  if (idx >= 0 && _owner) {
+    _owner->OpenBookmark(static_cast<size_t>(idx), /*new_tab=*/true);
+  }
+}
+
+- (void)copyBookmarkLinkClicked:(id)sender {
+  NSInteger idx = [sender tag];
+  const auto& items = clean_engine::CleanBookmarksStore::Get()->items();
+  if (idx >= 0 && static_cast<size_t>(idx) < items.size()) {
+    NSPasteboard* pb = NSPasteboard.generalPasteboard;
+    [pb clearContents];
+    [pb setString:base::SysUTF8ToNSString(items[static_cast<size_t>(idx)].url.spec())
+          forType:NSPasteboardTypeString];
+  }
+}
+
+- (void)removeBookmarkClicked:(id)sender {
+  NSInteger idx = [sender tag];
+  if (idx >= 0 && _owner) {
+    _owner->RemoveBookmark(static_cast<size_t>(idx));
+  }
+}
+
 - (void)toggleShieldPopover:(id)sender {
   if (!_shieldPopover) {
     _shieldController = [[CleanShieldPopoverController alloc] initWithWindow:_owner];
@@ -330,9 +403,11 @@ namespace {
 
 constexpr CGFloat kTabBarHeight = 30;
 constexpr CGFloat kToolbarHeight = 36;
+constexpr CGFloat kBookmarksBarHeight = 28;
 constexpr CGFloat kChromeHeight = kTabBarHeight + kToolbarHeight;
 constexpr CGFloat kPadding = 6;
 constexpr CGFloat kNavButtonWidth = 32;
+constexpr CGFloat kBookmarkButtonWidth = 28;
 constexpr CGFloat kShieldButtonWidth = 104;
 constexpr CGFloat kControlHeight = 24;
 constexpr CGFloat kMinWindowWidth = 520;
@@ -341,13 +416,18 @@ constexpr CGFloat kMinWindowHeight = 340;
 struct MacWindowState {
   CleanWindowDelegate* __strong delegate = nil;
   NSView* __weak tab_bar_view = nil;
+  NSView* __weak toolbar_view = nil;
+  NSView* __weak bookmarks_bar_view = nil;
   NSView* __weak content_container = nil;
   NSTextField* __weak url_field = nil;
   NSButton* __weak back_button = nil;
   NSButton* __weak forward_button = nil;
   NSButton* __weak reload_button = nil;
   NSButton* __weak stop_button = nil;
+  NSButton* __weak bookmark_button = nil;
   NSButton* __weak shield_button = nil;
+  bool tab_fullscreen = false;
+  bool was_window_fullscreen = false;
 };
 
 display::ScopedNativeScreen* g_screen = nullptr;
@@ -486,6 +566,169 @@ void RebuildMacTabStrip(CleanWindow* win) {
   [tab_bar addSubview:divider];
 }
 
+void LayoutMacChrome(CleanWindow* win) {
+  if (!g_window_map || !g_window_map->contains(win)) {
+    return;
+  }
+  MacWindowState& state = (*g_window_map)[win];
+  NSWindow* window = state.delegate.window;
+  if (!window || !window.contentView) {
+    return;
+  }
+  NSRect bounds = window.contentView.bounds;
+  CGFloat w = NSWidth(bounds);
+  CGFloat h = NSHeight(bounds);
+
+  bool hide_chrome = CleanWindow::ShouldHideToolbar() || state.tab_fullscreen;
+  bool show_bookmarks =
+      !hide_chrome && CleanBookmarksStore::Get()->IsBarVisible();
+
+  CGFloat top_used = 0;
+  if (!hide_chrome) {
+    if (state.tab_bar_view) {
+      state.tab_bar_view.hidden = NO;
+      state.tab_bar_view.frame =
+          NSMakeRect(0, h - kTabBarHeight, w, kTabBarHeight);
+    }
+    if (state.toolbar_view) {
+      state.toolbar_view.hidden = NO;
+      state.toolbar_view.frame =
+          NSMakeRect(0, h - kTabBarHeight - kToolbarHeight, w, kToolbarHeight);
+    }
+    top_used = kChromeHeight;
+    if (state.bookmarks_bar_view) {
+      if (show_bookmarks) {
+        state.bookmarks_bar_view.hidden = NO;
+        state.bookmarks_bar_view.frame = NSMakeRect(
+            0, h - kChromeHeight - kBookmarksBarHeight, w, kBookmarksBarHeight);
+        top_used += kBookmarksBarHeight;
+      } else {
+        state.bookmarks_bar_view.hidden = YES;
+      }
+    }
+  } else {
+    if (state.tab_bar_view) {
+      state.tab_bar_view.hidden = YES;
+    }
+    if (state.toolbar_view) {
+      state.toolbar_view.hidden = YES;
+    }
+    if (state.bookmarks_bar_view) {
+      state.bookmarks_bar_view.hidden = YES;
+    }
+  }
+
+  CGFloat content_h = std::max<CGFloat>(0, h - top_used);
+  if (state.content_container) {
+    state.content_container.frame = NSMakeRect(0, 0, w, content_h);
+    if (content::WebContents* wc = win->web_contents()) {
+      NSView* web_view = wc->GetNativeView().GetNativeNSView();
+      if (web_view && web_view.superview == state.content_container) {
+        web_view.frame = state.content_container.bounds;
+        wc->Resize(gfx::Rect(0, 0, static_cast<int>(w),
+                             static_cast<int>(content_h)));
+      }
+    }
+  }
+}
+
+void RebuildMacBookmarksBar(CleanWindow* win) {
+  if (CleanWindow::ShouldHideToolbar() || !g_window_map ||
+      !g_window_map->contains(win)) {
+    return;
+  }
+  MacWindowState& state = (*g_window_map)[win];
+  NSView* bar = state.bookmarks_bar_view;
+  if (!bar) {
+    return;
+  }
+
+  for (NSView* sub in [bar.subviews copy]) {
+    [sub removeFromSuperview];
+  }
+
+  const auto& items = CleanBookmarksStore::Get()->items();
+  const CGFloat bar_w = NSWidth(bar.bounds);
+  const CGFloat pill_h = 20;
+  const CGFloat pill_y = (kBookmarksBarHeight - pill_h) / 2.0;
+
+  if (items.empty()) {
+    NSTextField* hint = [NSTextField
+        labelWithString:@"Press ⌘D or click ★ to bookmark a page"];
+    hint.font = [NSFont systemFontOfSize:11];
+    hint.textColor = [NSColor secondaryLabelColor];
+    hint.frame = NSMakeRect(kPadding + 4, (kBookmarksBarHeight - 16) / 2.0,
+                            std::max<CGFloat>(100, bar_w - kPadding * 2), 16);
+    [bar addSubview:hint];
+  } else {
+    CGFloat x = kPadding;
+    for (size_t i = 0; i < items.size(); ++i) {
+      NSString* title = base::SysUTF16ToNSString(items[i].title);
+      NSString* url_str = base::SysUTF8ToNSString(items[i].url.spec());
+
+      NSDictionary* attrs = @{NSFontAttributeName : [NSFont systemFontOfSize:11]};
+      CGFloat text_w = ceil([title sizeWithAttributes:attrs].width);
+      CGFloat btn_w = std::clamp<CGFloat>(text_w + 30.0, 56.0, 164.0);
+      if (x + btn_w > bar_w - kPadding) {
+        break;
+      }
+
+      NSButton* btn = [[NSButton alloc]
+          initWithFrame:NSMakeRect(x, pill_y, btn_w, pill_h)];
+      btn.bezelStyle = NSBezelStyleRecessed;
+      btn.showsBorderOnlyWhileMouseInside = YES;
+      btn.font = [NSFont systemFontOfSize:11];
+      btn.lineBreakMode = NSLineBreakByTruncatingTail;
+      btn.alignment = NSTextAlignmentLeft;
+      btn.image = [NSImage imageWithSystemSymbolName:@"bookmark.fill"
+                            accessibilityDescription:@"Bookmark"];
+      btn.imagePosition = NSImageLeading;
+      btn.imageScaling = NSImageScaleProportionallyDown;
+      btn.title = [NSString stringWithFormat:@" %@", title];
+      btn.toolTip = [NSString stringWithFormat:@"%@\n%@", title, url_str];
+      btn.tag = static_cast<NSInteger>(i);
+      btn.target = state.delegate;
+      btn.action = @selector(bookmarkItemClicked:);
+
+      NSMenu* ctx = [[NSMenu alloc] initWithTitle:@""];
+      NSMenuItem* open_new = [[NSMenuItem alloc]
+          initWithTitle:@"Open in New Tab"
+                 action:@selector(openBookmarkInNewTabClicked:)
+          keyEquivalent:@""];
+      open_new.target = state.delegate;
+      open_new.tag = static_cast<NSInteger>(i);
+      [ctx addItem:open_new];
+
+      NSMenuItem* copy_link = [[NSMenuItem alloc]
+          initWithTitle:@"Copy Link"
+                 action:@selector(copyBookmarkLinkClicked:)
+          keyEquivalent:@""];
+      copy_link.target = state.delegate;
+      copy_link.tag = static_cast<NSInteger>(i);
+      [ctx addItem:copy_link];
+
+      [ctx addItem:[NSMenuItem separatorItem]];
+
+      NSMenuItem* remove_item = [[NSMenuItem alloc]
+          initWithTitle:@"Remove Bookmark"
+                 action:@selector(removeBookmarkClicked:)
+          keyEquivalent:@""];
+      remove_item.target = state.delegate;
+      remove_item.tag = static_cast<NSInteger>(i);
+      [ctx addItem:remove_item];
+
+      btn.menu = ctx;
+      [bar addSubview:btn];
+      x += btn_w + 4.0;
+    }
+  }
+
+  NSBox* divider = [[NSBox alloc] initWithFrame:NSMakeRect(0, 0, bar_w, 1)];
+  divider.boxType = NSBoxSeparator;
+  divider.autoresizingMask = NSViewWidthSizable;
+  [bar addSubview:divider];
+}
+
 // static
 void CleanWindow::PlatformInit() {
   if (!g_screen) {
@@ -548,7 +791,10 @@ void CleanWindow::PlatformCreateWindow(const gfx::Size& initial_size) {
 
   NSRect container_frame = bounds;
   if (!ShouldHideToolbar()) {
-    container_frame.size.height -= kChromeHeight;
+    bool show_bookmarks = CleanBookmarksStore::Get()->IsBarVisible();
+    CGFloat top_chrome =
+        kChromeHeight + (show_bookmarks ? kBookmarksBarHeight : 0);
+    container_frame.size.height -= top_chrome;
 
     // Top tab strip
     NSView* tab_bar = [[NSView alloc]
@@ -558,29 +804,35 @@ void CleanWindow::PlatformCreateWindow(const gfx::Size& initial_size) {
     [content addSubview:tab_bar];
     state.tab_bar_view = tab_bar;
 
-    // Navigation + URL + Shield toolbar below tab strip
-    CGFloat bar_y = NSMaxY(bounds) - kChromeHeight;
-    CGFloat ctrl_y = bar_y + (kToolbarHeight - kControlHeight) / 2.0;
+    // Navigation + URL + Bookmark Star + Shield toolbar below tab strip
+    NSView* toolbar = [[NSView alloc]
+        initWithFrame:NSMakeRect(0, NSMaxY(bounds) - kChromeHeight, width,
+                                 kToolbarHeight)];
+    toolbar.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+    [content addSubview:toolbar];
+    state.toolbar_view = toolbar;
+
+    CGFloat ctrl_y = (kToolbarHeight - kControlHeight) / 2.0;
     CGFloat x = kPadding;
 
     state.back_button = MakeNavButton(
         NSMakeRect(x, ctrl_y, kNavButtonWidth, kControlHeight), @"Back",
-        @"chevron.left", content, kNavBack, delegate, @"", 0);
+        @"chevron.left", toolbar, kNavBack, delegate, @"", 0);
     x += kNavButtonWidth + 4;
 
     state.forward_button = MakeNavButton(
         NSMakeRect(x, ctrl_y, kNavButtonWidth, kControlHeight), @"Forward",
-        @"chevron.right", content, kNavForward, delegate, @"", 0);
+        @"chevron.right", toolbar, kNavForward, delegate, @"", 0);
     x += kNavButtonWidth + 4;
 
     state.reload_button = MakeNavButton(
         NSMakeRect(x, ctrl_y, kNavButtonWidth, kControlHeight), @"Reload",
-        @"arrow.clockwise", content, kNavReload, delegate, @"", 0);
+        @"arrow.clockwise", toolbar, kNavReload, delegate, @"", 0);
     x += kNavButtonWidth + 4;
 
     state.stop_button = MakeNavButton(
         NSMakeRect(x, ctrl_y, kNavButtonWidth, kControlHeight), @"Stop",
-        @"xmark", content, kNavStop, delegate, @"", 0);
+        @"xmark", toolbar, kNavStop, delegate, @"", 0);
     x += kNavButtonWidth + 8;
 
     CGFloat right_x = NSWidth(bounds) - kPadding;
@@ -605,9 +857,26 @@ void CleanWindow::PlatformCreateWindow(const gfx::Size& initial_size) {
       private_badge.title = @" Private";
       private_badge.contentTintColor = [NSColor systemPurpleColor];
       private_badge.enabled = NO;
-      [content addSubview:private_badge];
+      [toolbar addSubview:private_badge];
       right_x = badge_x - 6;
     }
+
+    // Bookmark Star button right beside URL field
+    CGFloat star_x = right_x - kBookmarkButtonWidth;
+    NSButton* star_btn = [[NSButton alloc]
+        initWithFrame:NSMakeRect(star_x, ctrl_y, kBookmarkButtonWidth,
+                                 kControlHeight)];
+    star_btn.bezelStyle = NSBezelStyleTexturedRounded;
+    star_btn.autoresizingMask = (NSViewMinXMargin | NSViewMinYMargin);
+    star_btn.image = [NSImage imageWithSystemSymbolName:@"star"
+                               accessibilityDescription:@"Bookmark This Tab"];
+    star_btn.imagePosition = NSImageOnly;
+    star_btn.toolTip = @"Bookmark this tab (⌘D)";
+    star_btn.target = delegate;
+    star_btn.action = @selector(toggleBookmarkClicked:);
+    [toolbar addSubview:star_btn];
+    state.bookmark_button = star_btn;
+    right_x = star_x - 6;
 
     CGFloat url_w = right_x - x;
 
@@ -621,7 +890,7 @@ void CleanWindow::PlatformCreateWindow(const gfx::Size& initial_size) {
     url_field.placeholderString = @"https://... (direct URL only)";
     url_field.cell.wraps = NO;
     url_field.cell.scrollable = YES;
-    [content addSubview:url_field];
+    [toolbar addSubview:url_field];
     state.url_field = url_field;
 
     NSButton* shield_btn = [[NSButton alloc]
@@ -634,14 +903,27 @@ void CleanWindow::PlatformCreateWindow(const gfx::Size& initial_size) {
     shield_btn.imagePosition = NSImageLeading;
     shield_btn.target = delegate;
     shield_btn.action = @selector(toggleShieldPopover:);
-    [content addSubview:shield_btn];
+    [toolbar addSubview:shield_btn];
     state.shield_button = shield_btn;
+
+    // Bookmarks bar below navigation toolbar
+    NSView* bookmarks_bar = [[NSView alloc]
+        initWithFrame:NSMakeRect(0, NSMaxY(bounds) - kChromeHeight - kBookmarksBarHeight,
+                                 width, kBookmarksBarHeight)];
+    bookmarks_bar.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+    bookmarks_bar.hidden = !show_bookmarks;
+    [content addSubview:bookmarks_bar];
+    state.bookmarks_bar_view = bookmarks_bar;
   }
 
   NSView* container = [[NSView alloc] initWithFrame:container_frame];
   container.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
   [content addSubview:container];
   state.content_container = container;
+
+  if (!ShouldHideToolbar()) {
+    RebuildMacBookmarksBar(this);
+  }
 
   [window center];
   [window makeKeyAndOrderFront:nil];
@@ -815,6 +1097,57 @@ void CleanWindow::PlatformUpdateShieldUI() {
   }
 }
 
+void CleanWindow::PlatformUpdateBookmarksUI() {
+  if (ShouldHideToolbar() || !g_window_map || !g_window_map->contains(this)) {
+    return;
+  }
+  MacWindowState& state = (*g_window_map)[this];
+  if (NSButton* star = state.bookmark_button) {
+    bool bookmarked = IsActiveTabBookmarked();
+    star.image = [NSImage
+        imageWithSystemSymbolName:bookmarked ? @"star.fill" : @"star"
+         accessibilityDescription:bookmarked ? @"Remove Bookmark"
+                                             : @"Bookmark This Tab"];
+    star.contentTintColor = bookmarked ? [NSColor systemYellowColor] : nil;
+    star.toolTip = bookmarked ? @"Remove bookmark (⌘D)"
+                              : @"Bookmark this tab (⌘D)";
+  }
+  LayoutMacChrome(this);
+  RebuildMacBookmarksBar(this);
+}
+
+void CleanWindow::PlatformSetTabFullscreen(bool fullscreen) {
+  if (!g_window_map || !g_window_map->contains(this)) {
+    return;
+  }
+  MacWindowState& state = (*g_window_map)[this];
+  NSWindow* window = state.delegate.window;
+  if (!window) {
+    return;
+  }
+
+  bool already_window_fs =
+      (window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+
+  if (fullscreen) {
+    if (!state.tab_fullscreen) {
+      state.was_window_fullscreen = already_window_fs;
+    }
+    state.tab_fullscreen = true;
+    LayoutMacChrome(this);
+    if (!already_window_fs) {
+      [window toggleFullScreen:nil];
+    }
+  } else {
+    state.tab_fullscreen = false;
+    LayoutMacChrome(this);
+    if (already_window_fs && !state.was_window_fullscreen) {
+      [window toggleFullScreen:nil];
+    }
+    state.was_window_fullscreen = false;
+  }
+}
+
 void CleanWindow::PlatformActivate(content::WebContents* contents) {
   contents->Focus();
   if (g_window_map && g_window_map->contains(this)) {
@@ -840,10 +1173,20 @@ bool CleanWindow::PlatformPreHandleKeyboardEvent(
   NSEventModifierFlags mods = ns_event.modifierFlags & kShortcutModMask;
   NSString* chars = [ns_event.charactersIgnoringModifiers lowercaseString];
 
+  // Exit HTML5/video fullscreen on Escape.
+  if (mods == 0 && ns_event.keyCode == 53 && IsTabFullscreen()) {
+    ExitTabFullscreen();
+    return true;
+  }
+
   // Intercept core browser shortcuts BEFORE web page JS can swallow them.
   if (mods == NSEventModifierFlagCommand) {
     if (!ShouldHideToolbar() && [chars isEqualToString:@"l"]) {
       PlatformFocusURLBar();
+      return true;
+    }
+    if (!ShouldHideToolbar() && [chars isEqualToString:@"d"]) {
+      ToggleBookmarkForActiveTab();
       return true;
     }
     if ([chars isEqualToString:@"t"]) {
@@ -912,6 +1255,10 @@ bool CleanWindow::PlatformPreHandleKeyboardEvent(
       Close();
       return true;
     }
+    if (!ShouldHideToolbar() && [chars isEqualToString:@"b"]) {
+      ToggleBookmarksBar();
+      return true;
+    }
     if ([chars isEqualToString:@"="] || [chars isEqualToString:@"+"]) {
       ZoomIn();
       return true;
@@ -939,6 +1286,12 @@ bool CleanWindow::PlatformPreHandleKeyboardEvent(
       SelectPreviousTab();
       return true;
     }
+  }
+
+  if (mods == (NSEventModifierFlagCommand | NSEventModifierFlagControl) &&
+      [chars isEqualToString:@"f"]) {
+    [(*g_window_map)[this].delegate.window toggleFullScreen:nil];
+    return true;
   }
 
   if ((mods == NSEventModifierFlagControl ||

@@ -1,7 +1,51 @@
+#include "traceshield/browser/clean_bookmarks.h"
 #include "traceshield/browser/clean_browser_main_parts.h"
 #include "traceshield/browser/clean_updater_mac.h"
 
 #import <Cocoa/Cocoa.h>
+
+#include "base/strings/sys_string_conversions.h"
+
+@interface CleanBookmarksMenuDelegate : NSObject <NSMenuDelegate>
+@end
+
+@implementation CleanBookmarksMenuDelegate
+
+- (void)menuNeedsUpdate:(NSMenu*)menu {
+  [menu removeAllItems];
+
+  NSMenuItem* bookmark_tab =
+      [[NSMenuItem alloc] initWithTitle:@"Bookmark This Tab"
+                                 action:@selector(toggleBookmark:)
+                          keyEquivalent:@"d"];
+  [menu addItem:bookmark_tab];
+
+  bool bar_visible = clean_engine::CleanBookmarksStore::Get()->IsBarVisible();
+  NSMenuItem* toggle_bar = [[NSMenuItem alloc]
+      initWithTitle:bar_visible ? @"Hide Bookmarks Bar" : @"Show Bookmarks Bar"
+             action:@selector(toggleBookmarksBar:)
+      keyEquivalent:@"B"];
+  toggle_bar.keyEquivalentModifierMask =
+      NSEventModifierFlagCommand | NSEventModifierFlagShift;
+  [menu addItem:toggle_bar];
+
+  const auto& items = clean_engine::CleanBookmarksStore::Get()->items();
+  if (!items.empty()) {
+    [menu addItem:[NSMenuItem separatorItem]];
+    for (size_t i = 0; i < items.size(); ++i) {
+      NSString* title = base::SysUTF16ToNSString(items[i].title);
+      NSMenuItem* entry =
+          [[NSMenuItem alloc] initWithTitle:title
+                                     action:@selector(openBookmarkFromMenu:)
+                              keyEquivalent:@""];
+      entry.tag = static_cast<NSInteger>(i);
+      entry.toolTip = base::SysUTF8ToNSString(items[i].url.spec());
+      [menu addItem:entry];
+    }
+  }
+}
+
+@end
 
 namespace clean_engine {
 
@@ -91,6 +135,23 @@ NSMenu* BuildViewMenu() {
   [menu addItem:CreateMenuItem(@"Actual Size", @selector(resetZoom:), @"0")];
   [menu addItem:CreateMenuItem(@"Zoom In", @selector(zoomIn:), @"+")];
   [menu addItem:CreateMenuItem(@"Zoom Out", @selector(zoomOut:), @"-")];
+  [menu addItem:[NSMenuItem separatorItem]];
+  NSMenuItem* fullscreen_item = CreateMenuItem(
+      @"Enter Full Screen", @selector(toggleFullScreen:), @"f");
+  fullscreen_item.keyEquivalentModifierMask =
+      NSEventModifierFlagCommand | NSEventModifierFlagControl;
+  [menu addItem:fullscreen_item];
+  return menu;
+}
+
+NSMenu* BuildBookmarksMenu() {
+  static CleanBookmarksMenuDelegate* delegate = nil;
+  if (!delegate) {
+    delegate = [[CleanBookmarksMenuDelegate alloc] init];
+  }
+  NSMenu* menu = [[NSMenu alloc] initWithTitle:@"Bookmarks"];
+  menu.delegate = delegate;
+  [delegate menuNeedsUpdate:menu];
   return menu;
 }
 
@@ -128,9 +189,10 @@ NSMenu* BuildMainMenu() {
   NSMenu* main_menu = [[NSMenu alloc] initWithTitle:@""];
   using Builder = NSMenu* (*)();
   // Intentionally omits Debug / Developer Tools menu.
-  static const Builder kBuilders[] = {&BuildAppMenu,    &BuildFileMenu,
-                                      &BuildEditMenu,   &BuildViewMenu,
-                                      &BuildHistoryMenu, &BuildWindowMenu};
+  static const Builder kBuilders[] = {
+      &BuildAppMenu,     &BuildFileMenu,    &BuildEditMenu,
+      &BuildViewMenu,    &BuildHistoryMenu, &BuildBookmarksMenu,
+      &BuildWindowMenu};
   for (auto* builder : kBuilders) {
     NSMenuItem* item = [[NSMenuItem alloc] initWithTitle:@""
                                                   action:nullptr

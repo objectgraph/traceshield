@@ -96,9 +96,9 @@ echo "  -> TraceShield-latest-arm64.dmg (fresh-install alias of $LATEST_NAME)"
 "$RCLONE_BIN" copyto --s3-no-check-bucket --s3-chunk-size 64M --s3-upload-concurrency 4 \
   "$LATEST_DMG" "$R2_DEST/TraceShield-latest-arm64.dmg"
 
-echo "  -> appcast.xml (Cache-Control: no-cache, max-age=60)"
+echo "  -> appcast.xml (Cache-Control: no-cache, max-age=0, must-revalidate)"
 "$RCLONE_BIN" copyto --s3-no-check-bucket \
-  --header-upload "Cache-Control: no-cache, max-age=60" \
+  --header-upload "Cache-Control: no-cache, max-age=0, must-revalidate" \
   --header-upload "Content-Type: application/xml; charset=utf-8" \
   "$RELEASES_DIR/appcast.xml" "$R2_DEST/appcast.xml"
 

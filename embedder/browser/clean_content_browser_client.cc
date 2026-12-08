@@ -19,6 +19,7 @@
 #include "net/dns/public/dns_over_https_config.h"
 #include "net/dns/public/insecure_dns_mode.h"
 #include "net/dns/public/secure_dns_mode.h"
+#include "net/http/http_util.h"
 #include "services/network/public/cpp/transferable_directory.h"
 #include "services/network/public/cpp/url_loader_factory_builder.h"
 #include "services/network/public/mojom/network_context.mojom.h"
@@ -97,7 +98,25 @@ std::string CleanContentBrowserClient::GetUserAgent() {
 }
 
 blink::UserAgentMetadata CleanContentBrowserClient::GetUserAgentMetadata() {
-  return embedder_support::GetUserAgentMetadata();
+  blink::UserAgentMetadata meta = embedder_support::GetUserAgentMetadata();
+  auto has_brand = [](const blink::UserAgentBrandList& list,
+                      const std::string& name) {
+    for (const auto& entry : list) {
+      if (entry.brand == name) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (!has_brand(meta.brand_version_list, "Google Chrome")) {
+    meta.brand_version_list.emplace_back("Google Chrome",
+                                         CLEAN_ENGINE_MAJOR_VERSION);
+  }
+  if (!has_brand(meta.brand_full_version_list, "Google Chrome")) {
+    meta.brand_full_version_list.emplace_back("Google Chrome",
+                                              CLEAN_ENGINE_VERSION);
+  }
+  return meta;
 }
 
 base::FilePath
@@ -125,7 +144,8 @@ void CleanContentBrowserClient::ConfigureNetworkContextParams(
     cert_verifier::mojom::CertVerifierCreationParams*
         cert_verifier_creation_params) {
   network_context_params->user_agent = GetUserAgent();
-  network_context_params->accept_language = GetAcceptLangs(context);
+  network_context_params->accept_language =
+      net::HttpUtil::GenerateAcceptLanguageHeader(GetAcceptLangs(context));
   network_context_params->enable_zstd = true;
   network_context_params->enable_encrypted_cookies = false;
   network_context_params->http_cache_enabled = true;
