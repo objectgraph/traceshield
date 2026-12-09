@@ -191,6 +191,12 @@
   }
 }
 
+- (IBAction)togglePinActiveTab:(id)sender {
+  if (clean_engine::CleanWindow* win = clean_engine::CleanWindow::ActiveWindow()) {
+    win->TogglePinActiveTab();
+  }
+}
+
 - (void)addNativeEventProcessorObserver:
     (content::NativeEventProcessorObserver*)observer {
   _observers.AddObserver(observer);

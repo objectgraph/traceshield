@@ -1,4 +1,6 @@
 #include "traceshield/browser/clean_bookmarks.h"
+#include "traceshield/browser/clean_browser_context.h"
+#include "traceshield/browser/clean_content_browser_client.h"
 #include "traceshield/browser/clean_window.h"
 
 #import <Cocoa/Cocoa.h>
@@ -13,7 +15,12 @@
 #include "base/memory/raw_ptr.h"
 #include "base/strings/sys_string_conversions.h"
 #include "components/input/native_web_keyboard_event.h"
+#include "content/public/browser/context_menu_params.h"
+#include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
+#include "skia/ext/skia_utils_mac.h"
+#include "third_party/blink/public/common/context_menu_data/edit_flags.h"
 #include "ui/display/screen.h"
 #include "ui/gfx/native_ui_types.h"
 
@@ -205,6 +212,8 @@
 - (void)removeBookmarkClicked:(id)sender;
 - (void)selectTabClicked:(id)sender;
 - (void)closeTabClicked:(id)sender;
+- (void)togglePinTabClicked:(id)sender;
+- (void)duplicateTabClicked:(id)sender;
 - (void)addTabClicked:(id)sender;
 @end
 
@@ -328,6 +337,20 @@ void LayoutMacChrome(CleanWindow* win);
   }
 }
 
+- (void)togglePinTabClicked:(id)sender {
+  NSInteger idx = [sender tag];
+  if (idx >= 0 && _owner) {
+    _owner->TogglePinTab(static_cast<size_t>(idx));
+  }
+}
+
+- (void)duplicateTabClicked:(id)sender {
+  NSInteger idx = [sender tag];
+  if (idx >= 0 && _owner) {
+    _owner->DuplicateTab(static_cast<size_t>(idx));
+  }
+}
+
 - (void)addTabClicked:(id)sender {
   if (_owner) {
     _owner->AddNewBlankTab();
@@ -397,6 +420,170 @@ void LayoutMacChrome(CleanWindow* win);
 
 @end
 
+@interface CleanPageContextMenuHandler : NSObject
+- (instancetype)initWithWindow:(clean_engine::CleanWindow*)owner
+                   webContents:(content::WebContents*)wc
+                         rfhId:(content::GlobalRenderFrameHostId)rfh_id
+                       linkURL:(const GURL&)link_url
+                        srcURL:(const GURL&)src_url
+                       pageURL:(const GURL&)page_url
+                             x:(int)x
+                             y:(int)y;
+@end
+
+@implementation CleanPageContextMenuHandler {
+  raw_ptr<clean_engine::CleanWindow> _owner;
+  base::WeakPtr<content::WebContents> _wc;
+  content::GlobalRenderFrameHostId _rfhId;
+  GURL _linkURL;
+  GURL _srcURL;
+  GURL _pageURL;
+  int _x;
+  int _y;
+}
+
+- (instancetype)initWithWindow:(clean_engine::CleanWindow*)owner
+                   webContents:(content::WebContents*)wc
+                         rfhId:(content::GlobalRenderFrameHostId)rfh_id
+                       linkURL:(const GURL&)link_url
+                        srcURL:(const GURL&)src_url
+                       pageURL:(const GURL&)page_url
+                             x:(int)x
+                             y:(int)y {
+  if ((self = [super init])) {
+    _owner = owner;
+    _wc = wc ? wc->GetWeakPtr() : nullptr;
+    _rfhId = rfh_id;
+    _linkURL = link_url;
+    _srcURL = src_url;
+    _pageURL = page_url;
+    _x = x;
+    _y = y;
+  }
+  return self;
+}
+
+- (void)copyStringToPasteboard:(const std::string&)str {
+  NSPasteboard* pb = NSPasteboard.generalPasteboard;
+  [pb clearContents];
+  [pb setString:base::SysUTF8ToNSString(str) forType:NSPasteboardTypeString];
+}
+
+- (void)openLinkNewTab:(id)sender {
+  if (_owner && _linkURL.is_valid()) {
+    _owner->AddTab(_linkURL, nullptr, /*select=*/true);
+  }
+}
+
+- (void)openLinkIncognito:(id)sender {
+  if (_linkURL.is_valid()) {
+    if (auto* client = clean_engine::CleanContentBrowserClient::Get()) {
+      clean_engine::CleanWindow::CreateNewWindow(
+          client->off_the_record_browser_context(), _linkURL, nullptr,
+          gfx::Size());
+    }
+  }
+}
+
+- (void)copyLinkAddress:(id)sender {
+  if (_linkURL.is_valid()) {
+    [self copyStringToPasteboard:_linkURL.spec()];
+  }
+}
+
+- (void)openImageNewTab:(id)sender {
+  if (_owner && _srcURL.is_valid()) {
+    _owner->AddTab(_srcURL, nullptr, /*select=*/true);
+  }
+}
+
+- (void)copyImage:(id)sender {
+  if (content::RenderFrameHost* rfh =
+          content::RenderFrameHost::FromID(_rfhId)) {
+    rfh->CopyImageAt(_x, _y);
+  }
+}
+
+- (void)copyImageAddress:(id)sender {
+  if (_srcURL.is_valid()) {
+    [self copyStringToPasteboard:_srcURL.spec()];
+  }
+}
+
+- (void)doUndo:(id)sender {
+  if (_wc) {
+    _wc->Undo();
+  }
+}
+
+- (void)doRedo:(id)sender {
+  if (_wc) {
+    _wc->Redo();
+  }
+}
+
+- (void)doCut:(id)sender {
+  if (_wc) {
+    _wc->Cut();
+  }
+}
+
+- (void)doCopy:(id)sender {
+  if (_wc) {
+    _wc->Copy();
+  }
+}
+
+- (void)doPaste:(id)sender {
+  if (_wc) {
+    _wc->Paste();
+  }
+}
+
+- (void)doPasteAndMatchStyle:(id)sender {
+  if (_wc) {
+    _wc->PasteAndMatchStyle();
+  }
+}
+
+- (void)doSelectAll:(id)sender {
+  if (_wc) {
+    _wc->SelectAll();
+  }
+}
+
+- (void)doBack:(id)sender {
+  if (_owner) {
+    _owner->GoBackOrForward(-1);
+  }
+}
+
+- (void)doForward:(id)sender {
+  if (_owner) {
+    _owner->GoBackOrForward(1);
+  }
+}
+
+- (void)doReload:(id)sender {
+  if (_owner) {
+    _owner->Reload();
+  }
+}
+
+- (void)doToggleBookmark:(id)sender {
+  if (_owner) {
+    _owner->ToggleBookmarkForActiveTab();
+  }
+}
+
+- (void)copyPageURL:(id)sender {
+  if (_pageURL.is_valid()) {
+    [self copyStringToPasteboard:_pageURL.spec()];
+  }
+}
+
+@end
+
 namespace clean_engine {
 
 namespace {
@@ -461,6 +648,54 @@ NSButton* MakeNavButton(NSRect frame,
   return button;
 }
 
+NSImage* FaviconImageForTab(const TabInfo& info, CGFloat size) {
+  if (!info.favicon.drawsNothing()) {
+    NSImage* img = skia::SkBitmapToNSImage(info.favicon);
+    if (img) {
+      img.size = NSMakeSize(size, size);
+      return img;
+    }
+  }
+  NSImage* fallback = [NSImage imageWithSystemSymbolName:@"globe"
+                                accessibilityDescription:@"Page"];
+  if (fallback) {
+    fallback.size = NSMakeSize(size - 1.0, size - 1.0);
+  }
+  return fallback;
+}
+
+NSMenu* MakeTabContextMenu(size_t idx, bool is_pinned, id target) {
+  NSMenu* menu = [[NSMenu alloc] initWithTitle:@""];
+
+  NSMenuItem* pin_item = [[NSMenuItem alloc]
+      initWithTitle:is_pinned ? @"Unpin Tab" : @"Pin Tab"
+             action:@selector(togglePinTabClicked:)
+      keyEquivalent:@""];
+  pin_item.target = target;
+  pin_item.tag = static_cast<NSInteger>(idx);
+  [menu addItem:pin_item];
+
+  NSMenuItem* dup_item = [[NSMenuItem alloc]
+      initWithTitle:@"Duplicate Tab"
+             action:@selector(duplicateTabClicked:)
+      keyEquivalent:@""];
+  dup_item.target = target;
+  dup_item.tag = static_cast<NSInteger>(idx);
+  [menu addItem:dup_item];
+
+  [menu addItem:[NSMenuItem separatorItem]];
+
+  NSMenuItem* close_item = [[NSMenuItem alloc]
+      initWithTitle:@"Close Tab"
+             action:@selector(closeTabClicked:)
+      keyEquivalent:@""];
+  close_item.target = target;
+  close_item.tag = static_cast<NSInteger>(idx);
+  [menu addItem:close_item];
+
+  return menu;
+}
+
 }  // namespace
 
 void RebuildMacTabStrip(CleanWindow* win) {
@@ -482,24 +717,57 @@ void RebuildMacTabStrip(CleanWindow* win) {
   const CGFloat bar_w = NSWidth(tab_bar.bounds);
   const CGFloat add_btn_w = 26;
   const CGFloat gap = 4;
-  const CGFloat avail_w = std::max<CGFloat>(60, bar_w - kPadding * 2 - add_btn_w - gap);
-  const size_t count = std::max<size_t>(1, tabs.size());
-  const CGFloat tab_w = std::clamp<CGFloat>(
-      (avail_w - gap * static_cast<CGFloat>(count - 1)) /
-          static_cast<CGFloat>(count),
-      72, 210);
+  constexpr CGFloat kPinnedTabWidth = 34;
+  constexpr CGFloat kSeparatorWidth = 9;
+
+  size_t pinned_count = 0;
+  for (const TabInfo& t : tabs) {
+    if (t.is_pinned) {
+      ++pinned_count;
+    }
+  }
+  const size_t regular_count = tabs.size() - pinned_count;
+
+  CGFloat pinned_total_w =
+      pinned_count > 0
+          ? static_cast<CGFloat>(pinned_count) * (kPinnedTabWidth + gap)
+          : 0;
+  if (pinned_count > 0 && regular_count > 0) {
+    pinned_total_w += kSeparatorWidth;
+  }
+
+  const CGFloat avail_regular_w = std::max<CGFloat>(
+      60, bar_w - kPadding * 2 - add_btn_w - gap - pinned_total_w);
+  const size_t reg_denom = std::max<size_t>(1, regular_count);
+  const CGFloat regular_tab_w = std::clamp<CGFloat>(
+      (avail_regular_w - gap * static_cast<CGFloat>(reg_denom - 1)) /
+          static_cast<CGFloat>(reg_denom),
+      78, 210);
 
   CGFloat x = kPadding;
   const CGFloat pill_h = 22;
   const CGFloat pill_y = (kTabBarHeight - pill_h) / 2.0;
+  bool drew_separator = false;
 
   for (size_t i = 0; i < tabs.size(); ++i) {
     const TabInfo& info = tabs[i];
-    if (x + 48 > bar_w - add_btn_w - kPadding) {
+
+    if (!info.is_pinned && pinned_count > 0 && !drew_separator) {
+      NSBox* vsep = [[NSBox alloc]
+          initWithFrame:NSMakeRect(x + 2, pill_y + 3, 1, pill_h - 6)];
+      vsep.boxType = NSBoxSeparator;
+      [tab_bar addSubview:vsep];
+      x += kSeparatorWidth;
+      drew_separator = true;
+    }
+
+    const CGFloat this_w = info.is_pinned ? kPinnedTabWidth : regular_tab_w;
+    if (x + std::min<CGFloat>(this_w, 48) > bar_w - add_btn_w - kPadding) {
       break;
     }
 
-    NSView* pill = [[NSView alloc] initWithFrame:NSMakeRect(x, pill_y, tab_w, pill_h)];
+    NSView* pill =
+        [[NSView alloc] initWithFrame:NSMakeRect(x, pill_y, this_w, pill_h)];
     pill.wantsLayer = YES;
     pill.layer.cornerRadius = 6;
     if (info.is_active) {
@@ -513,35 +781,70 @@ void RebuildMacTabStrip(CleanWindow* win) {
           [NSColor.labelColor colorWithAlphaComponent:0.06].CGColor;
     }
 
-    const CGFloat close_w = 18;
-    NSButton* select_btn =
-        [[NSButton alloc] initWithFrame:NSMakeRect(6, 0, tab_w - close_w - 8, pill_h)];
-    select_btn.bordered = NO;
-    select_btn.alignment = NSTextAlignmentLeft;
-    select_btn.lineBreakMode = NSLineBreakByTruncatingTail;
-    select_btn.font = info.is_active
-                          ? [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold]
-                          : [NSFont systemFontOfSize:11 weight:NSFontWeightRegular];
-    select_btn.title = base::SysUTF16ToNSString(info.title);
-    select_btn.tag = static_cast<NSInteger>(i);
-    select_btn.target = state.delegate;
-    select_btn.action = @selector(selectTabClicked:);
-    [pill addSubview:select_btn];
+    NSString* title_ns = base::SysUTF16ToNSString(info.title);
+    NSString* tooltip_ns =
+        info.url_spec.empty()
+            ? title_ns
+            : [NSString stringWithFormat:@"%@\n%@", title_ns,
+                                         base::SysUTF8ToNSString(info.url_spec)];
+    NSMenu* ctx_menu =
+        MakeTabContextMenu(i, info.is_pinned, state.delegate);
+    pill.menu = ctx_menu;
 
-    NSButton* close_btn =
-        [[NSButton alloc] initWithFrame:NSMakeRect(tab_w - close_w - 2, 2, close_w, pill_h - 4)];
-    close_btn.bordered = NO;
-    close_btn.image = [NSImage imageWithSystemSymbolName:@"xmark"
-                                accessibilityDescription:@"Close Tab"];
-    close_btn.imageScaling = NSImageScaleProportionallyDown;
-    close_btn.contentTintColor = [NSColor secondaryLabelColor];
-    close_btn.tag = static_cast<NSInteger>(i);
-    close_btn.target = state.delegate;
-    close_btn.action = @selector(closeTabClicked:);
-    [pill addSubview:close_btn];
+    if (info.is_pinned) {
+      NSButton* pin_btn =
+          [[NSButton alloc] initWithFrame:NSMakeRect(0, 0, this_w, pill_h)];
+      pin_btn.bordered = NO;
+      pin_btn.image = FaviconImageForTab(info, 15.0);
+      pin_btn.imagePosition = NSImageOnly;
+      pin_btn.imageScaling = NSImageScaleProportionallyDown;
+      if (info.favicon.drawsNothing()) {
+        pin_btn.contentTintColor = [NSColor secondaryLabelColor];
+      }
+      pin_btn.toolTip = tooltip_ns;
+      pin_btn.tag = static_cast<NSInteger>(i);
+      pin_btn.target = state.delegate;
+      pin_btn.action = @selector(selectTabClicked:);
+      pin_btn.menu = ctx_menu;
+      [pill addSubview:pin_btn];
+    } else {
+      const CGFloat close_w = 18;
+      NSButton* select_btn = [[NSButton alloc]
+          initWithFrame:NSMakeRect(5, 0, this_w - close_w - 7, pill_h)];
+      select_btn.bordered = NO;
+      select_btn.alignment = NSTextAlignmentLeft;
+      select_btn.lineBreakMode = NSLineBreakByTruncatingTail;
+      select_btn.font =
+          info.is_active
+              ? [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold]
+              : [NSFont systemFontOfSize:11 weight:NSFontWeightRegular];
+      select_btn.image = FaviconImageForTab(info, 14.0);
+      select_btn.imagePosition = NSImageLeading;
+      select_btn.imageScaling = NSImageScaleProportionallyDown;
+      select_btn.title = [NSString stringWithFormat:@" %@", title_ns];
+      select_btn.toolTip = tooltip_ns;
+      select_btn.tag = static_cast<NSInteger>(i);
+      select_btn.target = state.delegate;
+      select_btn.action = @selector(selectTabClicked:);
+      select_btn.menu = ctx_menu;
+      [pill addSubview:select_btn];
+
+      NSButton* close_btn = [[NSButton alloc]
+          initWithFrame:NSMakeRect(this_w - close_w - 2, 2, close_w,
+                                   pill_h - 4)];
+      close_btn.bordered = NO;
+      close_btn.image = [NSImage imageWithSystemSymbolName:@"xmark"
+                                  accessibilityDescription:@"Close Tab"];
+      close_btn.imageScaling = NSImageScaleProportionallyDown;
+      close_btn.contentTintColor = [NSColor secondaryLabelColor];
+      close_btn.tag = static_cast<NSInteger>(i);
+      close_btn.target = state.delegate;
+      close_btn.action = @selector(closeTabClicked:);
+      [pill addSubview:close_btn];
+    }
 
     [tab_bar addSubview:pill];
-    x += tab_w + gap;
+    x += this_w + gap;
   }
 
   NSButton* add_btn =
@@ -1337,6 +1640,112 @@ bool CleanWindow::PlatformHandleKeyboardEvent(
     return [NSApp.mainMenu performKeyEquivalent:ns_event] == YES;
   }
   return false;
+}
+
+bool CleanWindow::PlatformHandleContextMenu(
+    content::RenderFrameHost& render_frame_host,
+    const content::ContextMenuParams& params) {
+  content::WebContents* wc =
+      content::WebContents::FromRenderFrameHost(&render_frame_host);
+  if (!wc) {
+    return false;
+  }
+  NSView* web_view = wc->GetNativeView().GetNativeNSView();
+  if (!web_view || !web_view.window) {
+    return false;
+  }
+
+  const GURL page_url = wc->GetVisibleURL();
+  CleanPageContextMenuHandler* handler = [[CleanPageContextMenuHandler alloc]
+      initWithWindow:this
+         webContents:wc
+               rfhId:render_frame_host.GetGlobalId()
+             linkURL:params.link_url
+              srcURL:params.src_url
+             pageURL:page_url
+                   x:params.x
+                   y:params.y];
+
+  NSMenu* menu = [[NSMenu alloc] initWithTitle:@""];
+  menu.autoenablesItems = NO;
+
+  auto add_item = [&](NSString* title, SEL action, bool enabled) {
+    NSMenuItem* item =
+        [[NSMenuItem alloc] initWithTitle:title action:action keyEquivalent:@""];
+    item.target = handler;
+    item.enabled = enabled ? YES : NO;
+    [menu addItem:item];
+  };
+
+  auto add_separator_if_needed = [&]() {
+    if (menu.numberOfItems > 0 && ![menu.itemArray.lastObject isSeparatorItem]) {
+      [menu addItem:[NSMenuItem separatorItem]];
+    }
+  };
+
+  // 1. Link actions
+  if (params.link_url.is_valid() && params.link_url.SchemeIsHTTPOrHTTPS()) {
+    add_item(@"Open Link in New Tab", @selector(openLinkNewTab:), true);
+    add_item(@"Open Link in Incognito Window", @selector(openLinkIncognito:),
+             true);
+    add_item(@"Copy Link Address", @selector(copyLinkAddress:), true);
+    add_separator_if_needed();
+  }
+
+  // 2. Image actions
+  if (params.has_image_contents && params.src_url.is_valid()) {
+    if (params.src_url.SchemeIsHTTPOrHTTPS()) {
+      add_item(@"Open Image in New Tab", @selector(openImageNewTab:), true);
+    }
+    add_item(@"Copy Image", @selector(copyImage:), true);
+    add_item(@"Copy Image Address", @selector(copyImageAddress:), true);
+    add_separator_if_needed();
+  }
+
+  // 3. Editable input or selected text actions
+  const bool has_selection = !params.selection_text.empty();
+  if (params.is_editable) {
+    add_item(@"Undo", @selector(doUndo:),
+             (params.edit_flags & blink::kCanUndo) != 0);
+    add_item(@"Redo", @selector(doRedo:),
+             (params.edit_flags & blink::kCanRedo) != 0);
+    add_separator_if_needed();
+    add_item(@"Cut", @selector(doCut:),
+             (params.edit_flags & blink::kCanCut) != 0);
+    add_item(@"Copy", @selector(doCopy:),
+             (params.edit_flags & blink::kCanCopy) != 0);
+    add_item(@"Paste", @selector(doPaste:),
+             (params.edit_flags & blink::kCanPaste) != 0);
+    add_item(@"Paste and Match Style", @selector(doPasteAndMatchStyle:),
+             (params.edit_flags & blink::kCanPaste) != 0);
+    add_item(@"Select All", @selector(doSelectAll:),
+             (params.edit_flags & blink::kCanSelectAll) != 0);
+    add_separator_if_needed();
+  } else if (has_selection) {
+    add_item(@"Copy", @selector(doCopy:), true);
+    add_item(@"Select All", @selector(doSelectAll:), true);
+    add_separator_if_needed();
+  }
+
+  // 4. Page navigation & bookmark actions (no Inspect / DevTools)
+  add_item(@"Back", @selector(doBack:), wc->GetController().CanGoBack());
+  add_item(@"Forward", @selector(doForward:),
+           wc->GetController().CanGoForward());
+  add_item(@"Reload", @selector(doReload:), true);
+  if (page_url.is_valid() && page_url.SchemeIsHTTPOrHTTPS()) {
+    add_separator_if_needed();
+    add_item(IsActiveTabBookmarked() ? @"Remove Bookmark"
+                                     : @"Bookmark This Tab",
+             @selector(doToggleBookmark:), true);
+    add_item(@"Copy Page URL", @selector(copyPageURL:), true);
+  }
+
+  NSPoint loc =
+      web_view.isFlipped
+          ? NSMakePoint(params.x, params.y)
+          : NSMakePoint(params.x, NSHeight(web_view.bounds) - params.y);
+  [menu popUpMenuPositioningItem:nil atLocation:loc inView:web_view];
+  return true;
 }
 
 bool CleanWindow::PlatformCloseWindow() {

@@ -11,7 +11,10 @@
 #include "base/functional/callback_forward.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/scoped_refptr.h"
+#include "base/memory/weak_ptr.h"
 #include "content/public/browser/web_contents_delegate.h"
+#include "third_party/blink/public/mojom/favicon/favicon_url.mojom-forward.h"
+#include "third_party/skia/include/core/SkBitmap.h"
 #include "ui/gfx/geometry/size.h"
 #include "url/gurl.h"
 
@@ -40,8 +43,11 @@ struct BlockedEntry {
 
 struct TabInfo {
   std::u16string title;
+  std::string url_spec;
   bool is_active = false;
+  bool is_pinned = false;
   uint64_t blocked_count = 0;
+  SkBitmap favicon;
 };
 
 class CleanWindow : public content::WebContentsDelegate {
@@ -73,6 +79,11 @@ class CleanWindow : public content::WebContentsDelegate {
   void SelectPreviousTab();
   void CloseTab(size_t index);
   void CloseActiveTab();
+  void SetTabPinned(size_t index, bool pinned, bool persist = true);
+  void TogglePinTab(size_t index);
+  void TogglePinActiveTab();
+  bool IsActiveTabPinned() const;
+  void DuplicateTab(size_t index);
   size_t tab_count() const { return tabs_.size(); }
   size_t active_tab_index() const { return active_tab_index_; }
   bool is_incognito() const;
@@ -145,6 +156,8 @@ class CleanWindow : public content::WebContentsDelegate {
   void CloseContents(content::WebContents* source) override;
   void NavigationStateChanged(content::WebContents* source,
                               content::InvalidateTypes changed_flags) override;
+  bool HandleContextMenu(content::RenderFrameHost& render_frame_host,
+                         const content::ContextMenuParams& params) override;
   content::KeyboardEventProcessingResult PreHandleKeyboardEvent(
       content::WebContents* source,
       const input::NativeWebKeyboardEvent& event) override;
@@ -188,6 +201,18 @@ class CleanWindow : public content::WebContentsDelegate {
                                content::Page& page);
   void OnTabDOMContentLoaded(content::WebContents* web_contents,
                              content::RenderFrameHost* render_frame_host);
+  void OnTabFaviconURLUpdated(
+      content::WebContents* web_contents,
+      const std::vector<blink::mojom::FaviconURLPtr>& candidates);
+  void RequestFaviconDownload(content::WebContents* web_contents,
+                              const GURL& icon_url);
+  void OnTabFaviconDownloaded(base::WeakPtr<content::WebContents> web_contents,
+                              int id,
+                              int http_status_code,
+                              const GURL& image_url,
+                              const std::vector<SkBitmap>& bitmaps,
+                              const std::vector<gfx::Size>& sizes);
+  void PersistPinnedTabs() const;
 
   void UpdateNavigationControls();
   void SyncActiveTabUI();
@@ -216,6 +241,8 @@ class CleanWindow : public content::WebContentsDelegate {
   bool PlatformPreHandleKeyboardEvent(
       const input::NativeWebKeyboardEvent& event);
   bool PlatformHandleKeyboardEvent(const input::NativeWebKeyboardEvent& event);
+  bool PlatformHandleContextMenu(content::RenderFrameHost& render_frame_host,
+                                 const content::ContextMenuParams& params);
   bool PlatformCloseWindow();
   void PlatformCleanUp();
 
@@ -224,6 +251,7 @@ class CleanWindow : public content::WebContentsDelegate {
   size_t active_tab_index_ = 0;
   raw_ptr<content::WebContents, DanglingUntriaged> fullscreen_web_contents_ =
       nullptr;
+  base::WeakPtrFactory<CleanWindow> weak_factory_{this};
 };
 
 }  // namespace clean_engine

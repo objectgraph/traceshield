@@ -11,6 +11,7 @@
 #include "base/run_loop.h"
 #include "traceshield/adblock/clean_adblock_manager.h"
 #include "traceshield/browser/clean_browser_context.h"
+#include "traceshield/browser/clean_pinned_tabs.h"
 #include "traceshield/browser/clean_window.h"
 #include "content/public/common/url_constants.h"
 #include "net/base/filename_util.h"
@@ -95,11 +96,29 @@ int CleanBrowserMainParts::PreMainMessageLoopRun() {
                                         base::OnceClosure());
   }
 
-  std::vector<GURL> urls = GetStartupURLs();
-  CleanWindow* win =
-      CleanWindow::CreateNewWindow(initial_ctx, urls[0], nullptr, gfx::Size());
-  for (size_t i = 1; i < urls.size(); ++i) {
-    win->AddTab(urls[i], nullptr, /*select=*/(i == urls.size() - 1));
+  const bool has_cli_urls =
+      !base::CommandLine::ForCurrentProcess()->GetArgs().empty();
+  const std::vector<PinnedTabRecord> pinned =
+      (!start_incognito && !has_cli_urls)
+          ? CleanPinnedTabsStore::Get()->items()
+          : std::vector<PinnedTabRecord>{};
+
+  if (!pinned.empty()) {
+    CleanWindow* win = CleanWindow::CreateNewWindow(
+        initial_ctx, pinned[0].url, nullptr, gfx::Size());
+    win->SetTabPinned(0, true, /*persist=*/false);
+    for (size_t i = 1; i < pinned.size(); ++i) {
+      win->AddTab(pinned[i].url, nullptr, /*select=*/false);
+      win->SetTabPinned(i, true, /*persist=*/false);
+    }
+    win->SelectTab(0);
+  } else {
+    std::vector<GURL> urls = GetStartupURLs();
+    CleanWindow* win = CleanWindow::CreateNewWindow(initial_ctx, urls[0],
+                                                    nullptr, gfx::Size());
+    for (size_t i = 1; i < urls.size(); ++i) {
+      win->AddTab(urls[i], nullptr, /*select=*/(i == urls.size() - 1));
+    }
   }
   return 0;
 }

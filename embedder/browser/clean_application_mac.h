@@ -32,6 +32,7 @@
 - (IBAction)toggleBookmark:(id)sender;
 - (IBAction)toggleBookmarksBar:(id)sender;
 - (IBAction)openBookmarkFromMenu:(id)sender;
+- (IBAction)togglePinActiveTab:(id)sender;
 @end
 #endif  // __OBJC__
 

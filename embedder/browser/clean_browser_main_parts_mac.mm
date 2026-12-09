@@ -176,6 +176,9 @@ NSMenu* BuildWindowMenu() {
       NSEventModifierFlagCommand | NSEventModifierFlagShift;
   [menu addItem:prev_tab];
 
+  [menu addItem:CreateMenuItem(@"Pin / Unpin Tab",
+                               @selector(togglePinActiveTab:), @"")];
+
   [menu addItem:[NSMenuItem separatorItem]];
   [menu addItem:CreateMenuItem(@"Minimize", @selector(performMiniaturize:),
                                @"m")];

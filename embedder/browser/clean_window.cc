@@ -18,9 +18,11 @@
 #include "traceshield/adblock/clean_adblock_manager.h"
 #include "traceshield/browser/clean_bookmarks.h"
 #include "traceshield/browser/clean_content_browser_client.h"
+#include "traceshield/browser/clean_pinned_tabs.h"
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/browsing_data_filter_builder.h"
 #include "content/public/browser/browsing_data_remover.h"
+#include "content/public/browser/context_menu_params.h"
 #include "content/public/browser/host_zoom_map.h"
 #include "content/public/browser/keyboard_event_processing_result.h"
 #include "content/public/browser/navigation_controller.h"
@@ -39,6 +41,7 @@
 #include "third_party/blink/public/common/page/page_zoom.h"
 #include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
 #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
+#include "third_party/blink/public/mojom/favicon/favicon_url.mojom.h"
 #include "third_party/blink/public/mojom/peerconnection/webrtc_ip_handling_policy.mojom-shared.h"
 #include "ui/base/page_transition_types.h"
 #include "ui/base/window_open_disposition.h"
@@ -190,6 +193,15 @@ class CleanWindow::TabObserver : public content::WebContentsObserver {
     owner_->OnTabDOMContentLoaded(web_contents(), render_frame_host);
   }
 
+  void DidUpdateFaviconURL(
+      content::RenderFrameHost* render_frame_host,
+      const std::vector<blink::mojom::FaviconURLPtr>& candidates,
+      blink::mojom::FaviconUpdateReason reason) override {
+    if (render_frame_host && render_frame_host->IsInPrimaryMainFrame()) {
+      owner_->OnTabFaviconURLUpdated(web_contents(), candidates);
+    }
+  }
+
  private:
   raw_ptr<CleanWindow> owner_;
   bool using_google_ua_quirk_ = false;
@@ -201,6 +213,10 @@ struct CleanWindow::TabEntry {
   uint64_t blocked_count = 0;
   std::vector<BlockedEntry> blocked_entries;
   std::u16string title;
+  bool is_pinned = false;
+  std::string last_favicon_host;
+  GURL favicon_url;
+  SkBitmap favicon;
 };
 
 CleanWindow::CleanWindow(content::BrowserContext* browser_context)
@@ -445,6 +461,7 @@ void CleanWindow::CloseTab(size_t index) {
     return;
   }
 
+  const bool was_pinned = tabs_[index]->is_pinned;
   std::unique_ptr<TabEntry> closing = std::move(tabs_[index]);
   tabs_.erase(tabs_.begin() + static_cast<ptrdiff_t>(index));
 
@@ -459,6 +476,10 @@ void CleanWindow::CloseTab(size_t index) {
     closing->web_contents.reset();
   }
 
+  if (was_pinned) {
+    PersistPinnedTabs();
+  }
+
   if (active_tab_index_ >= tabs_.size()) {
     active_tab_index_ = tabs_.size() - 1;
   } else if (index < active_tab_index_) {
@@ -471,21 +492,107 @@ void CleanWindow::CloseActiveTab() {
   CloseTab(active_tab_index_);
 }
 
+void CleanWindow::SetTabPinned(size_t index, bool pinned, bool persist) {
+  if (index >= tabs_.size() || tabs_[index]->is_pinned == pinned) {
+    return;
+  }
+
+  TabEntry* active_ptr = ActiveTab();
+  std::unique_ptr<TabEntry> entry = std::move(tabs_[index]);
+  tabs_.erase(tabs_.begin() + static_cast<ptrdiff_t>(index));
+  entry->is_pinned = pinned;
+
+  // Keep all pinned tabs grouped at [0 .. pinned_count - 1].
+  size_t insert_pos = 0;
+  while (insert_pos < tabs_.size() && tabs_[insert_pos]->is_pinned) {
+    ++insert_pos;
+  }
+  tabs_.insert(tabs_.begin() + static_cast<ptrdiff_t>(insert_pos),
+               std::move(entry));
+
+  for (size_t i = 0; i < tabs_.size(); ++i) {
+    if (tabs_[i].get() == active_ptr) {
+      active_tab_index_ = i;
+      break;
+    }
+  }
+
+  if (persist) {
+    PersistPinnedTabs();
+  }
+  PlatformUpdateTabStrip();
+}
+
+void CleanWindow::TogglePinTab(size_t index) {
+  if (index >= tabs_.size()) {
+    return;
+  }
+  SetTabPinned(index, !tabs_[index]->is_pinned, /*persist=*/true);
+}
+
+void CleanWindow::TogglePinActiveTab() {
+  TogglePinTab(active_tab_index_);
+}
+
+bool CleanWindow::IsActiveTabPinned() const {
+  TabEntry* tab = ActiveTab();
+  return tab && tab->is_pinned;
+}
+
+void CleanWindow::DuplicateTab(size_t index) {
+  if (index >= tabs_.size() || !tabs_[index]->web_contents) {
+    return;
+  }
+  const GURL& url = tabs_[index]->web_contents->GetVisibleURL();
+  AddTab(url.is_valid() ? url : GURL(url::kAboutBlankURL), nullptr,
+         /*select=*/true);
+}
+
+void CleanWindow::PersistPinnedTabs() const {
+  if (is_incognito()) {
+    return;
+  }
+  std::vector<PinnedTabRecord> records;
+  for (const auto& tab : tabs_) {
+    if (!tab->is_pinned || !tab->web_contents) {
+      continue;
+    }
+    const GURL& url = tab->web_contents->GetVisibleURL();
+    if (url.is_valid() &&
+        (url.SchemeIs("https") || url.SchemeIs("http") ||
+         url.SchemeIs("file"))) {
+      records.push_back(PinnedTabRecord{tab->title, url});
+    }
+  }
+  CleanPinnedTabsStore::Get()->SaveItems(std::move(records));
+}
+
 std::vector<TabInfo> CleanWindow::GetTabInfos() const {
   std::vector<TabInfo> out;
   out.reserve(tabs_.size());
   for (size_t i = 0; i < tabs_.size(); ++i) {
     const TabEntry* tab = tabs_[i].get();
     std::u16string label = tab->title;
-    if (label.empty() && tab->web_contents) {
+    std::string url_spec;
+    if (tab->web_contents) {
       const GURL& url = tab->web_contents->GetVisibleURL();
-      if (url.is_valid() && !url.host().empty()) {
-        label = base::UTF8ToUTF16(url.host());
-      } else {
-        label = u"New Tab";
+      if (url.is_valid() && url.spec() != "about:blank") {
+        url_spec = url.spec();
+      }
+      if (label.empty()) {
+        if (url.is_valid() && !url.host().empty()) {
+          label = base::UTF8ToUTF16(url.host());
+        } else {
+          label = u"New Tab";
+        }
       }
     }
-    out.push_back({std::move(label), i == active_tab_index_, tab->blocked_count});
+    if (label.empty()) {
+      label = u"New Tab";
+    }
+    out.push_back({std::move(label), std::move(url_spec),
+                   i == active_tab_index_, tab->is_pinned, tab->blocked_count,
+                   tab->favicon});
   }
   return out;
 }
@@ -984,6 +1091,11 @@ void CleanWindow::NavigationStateChanged(
   PlatformUpdateTabStrip();
 }
 
+bool CleanWindow::HandleContextMenu(content::RenderFrameHost& render_frame_host,
+                                    const content::ContextMenuParams& params) {
+  return PlatformHandleContextMenu(render_frame_host, params);
+}
+
 content::KeyboardEventProcessingResult CleanWindow::PreHandleKeyboardEvent(
     content::WebContents* source,
     const input::NativeWebKeyboardEvent& event) {
@@ -1075,6 +1187,16 @@ void CleanWindow::OnTabPrimaryPageChanged(content::WebContents* source,
     return;
   }
   ResetTabBlockedStats(tab);
+  const GURL& url = source->GetVisibleURL();
+  std::string new_host = url.is_valid() ? std::string(url.host()) : "";
+  if (new_host != tab->last_favicon_host) {
+    tab->last_favicon_host = new_host;
+    tab->favicon_url = GURL();
+    tab->favicon.reset();
+  }
+  if (tab->is_pinned) {
+    PersistPinnedTabs();
+  }
   if (source == web_contents()) {
     UpdateNavigationControls();
   }
@@ -1088,6 +1210,23 @@ void CleanWindow::OnTabDOMContentLoaded(
     return;
   }
   const GURL& url = render_frame_host->GetLastCommittedURL();
+
+  // Fallback to /favicon.ico if the page didn't declare a <link rel="icon">.
+  if (render_frame_host->IsInPrimaryMainFrame() && url.is_valid() &&
+      (url.SchemeIs("https") || url.SchemeIs("http"))) {
+    TabEntry* tab = FindTab(source);
+    if (tab && tab->favicon_url.is_empty() && tab->favicon.drawsNothing()) {
+      GURL::Replacements rep;
+      rep.SetPathStr("/favicon.ico");
+      rep.ClearQuery();
+      rep.ClearRef();
+      GURL fallback = url.ReplaceComponents(rep);
+      if (fallback.is_valid()) {
+        RequestFaviconDownload(source, fallback);
+      }
+    }
+  }
+
   std::string css = CleanAdblockManager::Get()->GetCosmeticCSS(url);
   if (css.empty()) {
     return;
@@ -1115,6 +1254,95 @@ void CleanWindow::OnTabDOMContentLoaded(
   render_frame_host->ExecuteJavaScriptInIsolatedWorld(
       base::UTF8ToUTF16(script), base::NullCallback(),
       kCleanAdblockIsolatedWorldId);
+}
+
+void CleanWindow::OnTabFaviconURLUpdated(
+    content::WebContents* source,
+    const std::vector<blink::mojom::FaviconURLPtr>& candidates) {
+  TabEntry* tab = FindTab(source);
+  if (!tab || candidates.empty()) {
+    return;
+  }
+
+  GURL best_url;
+  int best_score = -1;
+  for (const auto& candidate : candidates) {
+    if (!candidate || !candidate->icon_url.is_valid()) {
+      continue;
+    }
+    int score = 0;
+    if (candidate->icon_type == blink::mojom::FaviconIconType::kFavicon) {
+      score += 1000;
+    } else if (candidate->icon_type ==
+               blink::mojom::FaviconIconType::kTouchIcon) {
+      score += 200;
+    } else {
+      score += 100;
+    }
+    for (const gfx::Size& sz : candidate->icon_sizes) {
+      if (sz.width() >= 16 && sz.width() <= 64) {
+        score += 500 - std::abs(sz.width() - 32);
+      } else if (sz.width() > 64) {
+        score += 100;
+      }
+    }
+    if (score > best_score) {
+      best_score = score;
+      best_url = candidate->icon_url;
+    }
+  }
+
+  if (!best_url.is_valid() || best_url == tab->favicon_url) {
+    return;
+  }
+  tab->favicon_url = best_url;
+  RequestFaviconDownload(source, best_url);
+}
+
+void CleanWindow::RequestFaviconDownload(content::WebContents* source,
+                                         const GURL& icon_url) {
+  if (!source || !icon_url.is_valid()) {
+    return;
+  }
+  source->DownloadImage(
+      icon_url, /*is_favicon=*/true, gfx::Size(32, 32), /*max_bitmap_size=*/64,
+      /*bypass_cache=*/false,
+      base::BindOnce(&CleanWindow::OnTabFaviconDownloaded,
+                     weak_factory_.GetWeakPtr(), source->GetWeakPtr()));
+}
+
+void CleanWindow::OnTabFaviconDownloaded(
+    base::WeakPtr<content::WebContents> weak_wc,
+    int id,
+    int http_status_code,
+    const GURL& image_url,
+    const std::vector<SkBitmap>& bitmaps,
+    const std::vector<gfx::Size>& sizes) {
+  if (!weak_wc || bitmaps.empty()) {
+    return;
+  }
+  TabEntry* tab = FindTab(weak_wc.get());
+  if (!tab) {
+    return;
+  }
+
+  const SkBitmap* best = nullptr;
+  int best_diff = 100000;
+  for (const SkBitmap& bmp : bitmaps) {
+    if (bmp.drawsNothing() || bmp.width() <= 0 || bmp.height() <= 0) {
+      continue;
+    }
+    int diff = std::abs(bmp.width() - 32);
+    if (!best || diff < best_diff) {
+      best = &bmp;
+      best_diff = diff;
+    }
+  }
+  if (!best) {
+    return;
+  }
+  tab->favicon = *best;
+  PlatformUpdateTabStrip();
 }
 
 }  // namespace clean_engine
