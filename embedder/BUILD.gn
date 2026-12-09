@@ -47,10 +47,14 @@ static_library("traceshield_lib") {
     "browser/clean_browser_main_parts_mac.mm",
     "browser/clean_content_browser_client.cc",
     "browser/clean_content_browser_client.h",
+    "browser/clean_media_mac.h",
+    "browser/clean_media_mac.mm",
     "browser/clean_permission_manager.cc",
     "browser/clean_permission_manager.h",
     "browser/clean_pinned_tabs.cc",
     "browser/clean_pinned_tabs.h",
+    "browser/clean_site_permissions.cc",
+    "browser/clean_site_permissions.h",
     "browser/clean_updater_mac.h",
     "browser/clean_updater_mac.mm",
     "browser/clean_webauthn_mac.h",
@@ -114,6 +118,7 @@ static_library("traceshield_lib") {
   ]
 
   frameworks = [
+    "AVFoundation.framework",
     "AppKit.framework",
     "Cocoa.framework",
     "CoreImage.framework",
@@ -340,7 +345,10 @@ tweak_info_plist("traceshield_plist") {
 }
 
 bundle_data("traceshield_app_icon") {
-  sources = [ "app/TraceShield.icns" ]
+  sources = [
+    "app/Assets.car",
+    "app/TraceShield.icns",
+  ]
   outputs = [ "{{bundle_resources_dir}}/{{source_file_part}}" ]
 }
 

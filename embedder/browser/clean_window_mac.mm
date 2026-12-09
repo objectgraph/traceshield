@@ -34,6 +34,8 @@
   NSTextField* __strong _hostLabel;
   NSSwitch* __strong _siteSwitch;
   NSSwitch* __strong _globalSwitch;
+  NSSwitch* __strong _micSwitch;
+  NSSwitch* __strong _camSwitch;
   NSTextField* __strong _statsLabel;
   NSTextView* __strong _logView;
   NSButton* __strong _clearSiteBtn;
@@ -48,7 +50,7 @@
 
 - (void)loadView {
   constexpr CGFloat kWidth = 340;
-  constexpr CGFloat kHeight = 352;
+  constexpr CGFloat kHeight = 420;
   NSView* root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, kWidth, kHeight)];
 
   NSTextField* title = [NSTextField labelWithString:@"TraceShield"];
@@ -86,23 +88,47 @@
   _globalSwitch.action = @selector(globalSwitchChanged:);
   [root addSubview:_globalSwitch];
 
-  NSBox* sep2 = [[NSBox alloc] initWithFrame:NSMakeRect(16, kHeight - 138, kWidth - 32, 1)];
+  NSBox* sepMedia = [[NSBox alloc] initWithFrame:NSMakeRect(16, kHeight - 138, kWidth - 32, 1)];
+  sepMedia.boxType = NSBoxSeparator;
+  [root addSubview:sepMedia];
+
+  NSTextField* micLbl = [NSTextField labelWithString:@"Microphone (this site)"];
+  micLbl.font = [NSFont systemFontOfSize:12];
+  micLbl.frame = NSMakeRect(16, kHeight - 166, 210, 20);
+  [root addSubview:micLbl];
+
+  _micSwitch = [[NSSwitch alloc] initWithFrame:NSMakeRect(kWidth - 58, kHeight - 169, 42, 24)];
+  _micSwitch.target = self;
+  _micSwitch.action = @selector(micSwitchChanged:);
+  [root addSubview:_micSwitch];
+
+  NSTextField* camLbl = [NSTextField labelWithString:@"Camera (this site)"];
+  camLbl.font = [NSFont systemFontOfSize:12];
+  camLbl.frame = NSMakeRect(16, kHeight - 196, 210, 20);
+  [root addSubview:camLbl];
+
+  _camSwitch = [[NSSwitch alloc] initWithFrame:NSMakeRect(kWidth - 58, kHeight - 199, 42, 24)];
+  _camSwitch.target = self;
+  _camSwitch.action = @selector(camSwitchChanged:);
+  [root addSubview:_camSwitch];
+
+  NSBox* sep2 = [[NSBox alloc] initWithFrame:NSMakeRect(16, kHeight - 210, kWidth - 32, 1)];
   sep2.boxType = NSBoxSeparator;
   [root addSubview:sep2];
 
   _statsLabel = [NSTextField labelWithString:@""];
   _statsLabel.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightMedium];
   _statsLabel.textColor = [NSColor secondaryLabelColor];
-  _statsLabel.frame = NSMakeRect(16, kHeight - 160, kWidth - 32, 16);
+  _statsLabel.frame = NSMakeRect(16, kHeight - 232, kWidth - 32, 16);
   [root addSubview:_statsLabel];
 
   NSTextField* logHeader = [NSTextField labelWithString:@"Blocked on this tab:"];
   logHeader.font = [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
-  logHeader.frame = NSMakeRect(16, kHeight - 182, kWidth - 32, 16);
+  logHeader.frame = NSMakeRect(16, kHeight - 254, kWidth - 32, 16);
   [root addSubview:logHeader];
 
   NSScrollView* scroll =
-      [[NSScrollView alloc] initWithFrame:NSMakeRect(16, 52, kWidth - 32, kHeight - 240)];
+      [[NSScrollView alloc] initWithFrame:NSMakeRect(16, 52, kWidth - 32, kHeight - 312)];
   scroll.hasVerticalScroller = YES;
   scroll.borderType = NSBezelBorder;
 
@@ -149,6 +175,14 @@
   _globalSwitch.state = global_on ? NSControlStateValueOn : NSControlStateValueOff;
   _siteSwitch.enabled = global_on && !host.empty();
   _siteSwitch.state = (global_on && site_on) ? NSControlStateValueOn : NSControlStateValueOff;
+  _micSwitch.enabled = !host.empty();
+  _micSwitch.state =
+      (!host.empty() && _owner->IsSiteMicrophoneAllowed()) ? NSControlStateValueOn
+                                                           : NSControlStateValueOff;
+  _camSwitch.enabled = !host.empty();
+  _camSwitch.state =
+      (!host.empty() && _owner->IsSiteCameraAllowed()) ? NSControlStateValueOn
+                                                       : NSControlStateValueOff;
   _clearSiteBtn.enabled = !host.empty();
 
   uint64_t rules = _owner->LoadedRuleCount();
@@ -181,6 +215,18 @@
 - (void)globalSwitchChanged:(id)sender {
   if (_owner) {
     _owner->SetGlobalShieldEnabled(_globalSwitch.state == NSControlStateValueOn);
+  }
+}
+
+- (void)micSwitchChanged:(id)sender {
+  if (_owner) {
+    _owner->SetSiteMicrophoneAllowed(_micSwitch.state == NSControlStateValueOn);
+  }
+}
+
+- (void)camSwitchChanged:(id)sender {
+  if (_owner) {
+    _owner->SetSiteCameraAllowed(_camSwitch.state == NSControlStateValueOn);
   }
 }
 

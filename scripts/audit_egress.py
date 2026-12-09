@@ -326,6 +326,7 @@ def main() -> int:
         f"--user-data-dir={profile_dir}",
         f"--proxy-server=http://127.0.0.1:{proxy_port}",
         "--proxy-bypass-list=127.0.0.1;localhost",
+        "--deny-media-prompts",
         url,
     ]
     print(f"Launching: {' '.join(cmd)}")

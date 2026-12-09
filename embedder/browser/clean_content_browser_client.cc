@@ -14,7 +14,10 @@
 #include "components/embedder_support/user_agent_utils.h"
 #include "content/public/browser/devtools_manager_delegate.h"
 #include "content/public/browser/render_frame_host.h"
+#include "content/public/browser/service_worker_version_base_info.h"
 #include "content/public/browser/web_contents.h"
+#include "mojo/public/cpp/bindings/binder_map.h"
+#include "mojo/public/cpp/bindings/self_owned_receiver.h"
 #include "net/base/features.h"
 #include "net/dns/public/dns_over_https_config.h"
 #include "net/dns/public/insecure_dns_mode.h"
@@ -26,7 +29,13 @@
 #include "services/network/public/mojom/network_service.mojom.h"
 #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
 #include "third_party/blink/public/common/web_preferences/web_preferences.h"
+#include "third_party/blink/public/mojom/badging/badging.mojom.h"
 #include "third_party/blink/public/mojom/css/preferred_color_scheme.mojom-shared.h"
+#include "third_party/blink/public/mojom/persistent_renderer_prefs.mojom.h"
+#include "third_party/blink/public/mojom/printing/web_printing.mojom.h"
+#include "third_party/blink/public/mojom/subapps/sub_apps_service.mojom.h"
+#include "third_party/blink/public/mojom/webshare/share_error.mojom.h"
+#include "third_party/blink/public/mojom/webshare/webshare.mojom.h"
 #include "ui/native_theme/native_theme.h"
 #include "url/gurl.h"
 
@@ -40,6 +49,52 @@ blink::mojom::PreferredColorScheme CurrentSystemColorScheme() {
           ui::NativeTheme::PreferredColorScheme::kDark)
              ? blink::mojom::PreferredColorScheme::kDark
              : blink::mojom::PreferredColorScheme::kLight;
+}
+
+// No-op App Badging service so web apps (Outlook, Teams, Slack, etc.) calling
+// navigator.setAppBadge() / clearAppBadge() resolve cleanly instead of getting
+// terminated by Chromium's BrowserInterfaceBroker for an unbound Mojo interface.
+class CleanBadgeService final : public blink::mojom::BadgeService {
+ public:
+  void SetBadge(blink::mojom::BadgeValuePtr value) override {}
+  void ClearBadge() override {}
+};
+
+// Minimal Web Share stub that cancels cleanly rather than killing the renderer.
+class CleanShareService final : public blink::mojom::ShareService {
+ public:
+  void Share(const std::string& title,
+             const std::string& text,
+             const GURL& url,
+             std::vector<blink::mojom::SharedFilePtr> files,
+             ShareCallback callback) override {
+    std::move(callback).Run(blink::mojom::ShareError::CANCELED);
+  }
+};
+
+template <typename Interface>
+void EmptyFrameBinder(content::RenderFrameHost*,
+                      mojo::PendingReceiver<Interface>) {}
+
+void BindBadgeServiceForFrame(
+    content::RenderFrameHost*,
+    mojo::PendingReceiver<blink::mojom::BadgeService> receiver) {
+  mojo::MakeSelfOwnedReceiver(std::make_unique<CleanBadgeService>(),
+                              std::move(receiver));
+}
+
+void BindBadgeServiceForServiceWorker(
+    const content::ServiceWorkerVersionBaseInfo&,
+    mojo::PendingReceiver<blink::mojom::BadgeService> receiver) {
+  mojo::MakeSelfOwnedReceiver(std::make_unique<CleanBadgeService>(),
+                              std::move(receiver));
+}
+
+void BindShareServiceForFrame(
+    content::RenderFrameHost*,
+    mojo::PendingReceiver<blink::mojom::ShareService> receiver) {
+  mojo::MakeSelfOwnedReceiver(std::make_unique<CleanShareService>(),
+                              std::move(receiver));
 }
 }  // namespace
 
@@ -247,6 +302,27 @@ bool CleanContentBrowserClient::
 
 bool CleanContentBrowserClient::HasErrorPage(int http_status_code) {
   return http_status_code >= 400 && http_status_code < 600;
+}
+
+void CleanContentBrowserClient::RegisterBrowserInterfaceBindersForFrame(
+    content::RenderFrameHost* render_frame_host,
+    mojo::BinderMapWithContext<content::RenderFrameHost*>* map) {
+  map->Add<blink::mojom::BadgeService>(&BindBadgeServiceForFrame);
+  map->Add<blink::mojom::ShareService>(&BindShareServiceForFrame);
+  map->Add<blink::mojom::PersistentRendererPrefsService>(
+      &EmptyFrameBinder<blink::mojom::PersistentRendererPrefsService>);
+  map->Add<blink::mojom::SubAppsService>(
+      &EmptyFrameBinder<blink::mojom::SubAppsService>);
+  map->Add<blink::mojom::WebPrintingService>(
+      &EmptyFrameBinder<blink::mojom::WebPrintingService>);
+}
+
+void CleanContentBrowserClient::RegisterBrowserInterfaceBindersForServiceWorker(
+    content::BrowserContext* browser_context,
+    const content::ServiceWorkerVersionBaseInfo& service_worker_version_info,
+    mojo::BinderMapWithContext<const content::ServiceWorkerVersionBaseInfo&>*
+        map) {
+  map->Add<blink::mojom::BadgeService>(&BindBadgeServiceForServiceWorker);
 }
 
 content::WebAuthenticationDelegate*

@@ -12,6 +12,7 @@
 #include "traceshield/adblock/clean_adblock_manager.h"
 #include "traceshield/browser/clean_browser_context.h"
 #include "traceshield/browser/clean_pinned_tabs.h"
+#include "traceshield/browser/clean_site_permissions.h"
 #include "traceshield/browser/clean_window.h"
 #include "content/public/common/url_constants.h"
 #include "net/base/filename_util.h"
@@ -74,6 +75,7 @@ void CleanBrowserMainParts::MaybeDestroyOffTheRecordContext() {
       return;
     }
   }
+  CleanSitePermissions::Get()->ClearAll(/*off_the_record=*/true);
   off_the_record_browser_context_.reset();
 }
 
@@ -130,6 +132,7 @@ void CleanBrowserMainParts::WillRunMainMessageLoop(
 
 void CleanBrowserMainParts::PostMainMessageLoopRun() {
   CleanWindow::Shutdown();
+  CleanSitePermissions::Get()->ClearAll(/*off_the_record=*/true);
   off_the_record_browser_context_.reset();
   browser_context_.reset();
 }

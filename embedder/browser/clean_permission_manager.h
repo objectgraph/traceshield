@@ -18,7 +18,7 @@ namespace clean_engine {
 // microphone, notifications, MIDI, sensors, clipboard, etc.).
 class CleanPermissionManager : public content::PermissionControllerDelegate {
  public:
-  CleanPermissionManager();
+  explicit CleanPermissionManager(bool off_the_record);
   CleanPermissionManager(const CleanPermissionManager&) = delete;
   CleanPermissionManager& operator=(const CleanPermissionManager&) = delete;
   ~CleanPermissionManager() override;
@@ -48,6 +48,9 @@ class CleanPermissionManager : public content::PermissionControllerDelegate {
   void ResetPermission(blink::PermissionType permission,
                        const GURL& requesting_origin,
                        const GURL& embedding_origin) override;
+
+ private:
+  bool off_the_record_ = false;
 };
 
 }  // namespace clean_engine

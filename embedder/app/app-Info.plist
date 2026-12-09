@@ -10,6 +10,8 @@
 	<string>${EXECUTABLE_NAME}</string>
 	<key>CFBundleIconFile</key>
 	<string>TraceShield</string>
+	<key>CFBundleIconName</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.traceshield.app</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -36,5 +38,9 @@
 	<true/>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>TraceShield uses Bluetooth to sign in with passkeys on your phone or tablet.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>TraceShield requests microphone access only for websites you explicitly allow.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>TraceShield requests camera access only for websites you explicitly allow.</string>
 </dict>
 </plist>

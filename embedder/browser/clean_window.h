@@ -12,6 +12,7 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
+#include "base/process/kill.h"
 #include "content/public/browser/web_contents_delegate.h"
 #include "third_party/blink/public/mojom/favicon/favicon_url.mojom-forward.h"
 #include "third_party/skia/include/core/SkBitmap.h"
@@ -130,6 +131,11 @@ class CleanWindow : public content::WebContentsDelegate {
   uint64_t LoadedRuleCount() const;
   void SetSiteShieldEnabled(bool enabled);
   void SetGlobalShieldEnabled(bool enabled);
+  bool IsSiteMicrophoneAllowed() const;
+  bool IsSiteCameraAllowed() const;
+  void SetSiteMicrophoneAllowed(bool allowed);
+  void SetSiteCameraAllowed(bool allowed);
+  void OnSitePermissionsChanged();
   void ClearCurrentSiteData();
   void ClearAllBrowsingData();
   static void ClearAllDataForContext(content::BrowserContext* browser_context,
@@ -169,6 +175,13 @@ class CleanWindow : public content::WebContentsDelegate {
                                          bool allowed_per_prefs,
                                          const url::Origin& origin,
                                          const GURL& resource_url) override;
+  bool CheckMediaAccessPermission(content::RenderFrameHost* render_frame_host,
+                                  const url::Origin& security_origin,
+                                  blink::mojom::MediaStreamType type) override;
+  void RequestMediaAccessPermission(
+      content::WebContents* web_contents,
+      const content::MediaStreamRequest& request,
+      content::MediaResponseCallback callback) override;
   bool CanEnterFullscreenModeForTab(
       content::RenderFrameHost* requesting_frame) override;
   void EnterFullscreenModeForTab(
@@ -204,6 +217,8 @@ class CleanWindow : public content::WebContentsDelegate {
   void OnTabFaviconURLUpdated(
       content::WebContents* web_contents,
       const std::vector<blink::mojom::FaviconURLPtr>& candidates);
+  void OnTabRenderProcessGone(content::WebContents* web_contents,
+                              base::TerminationStatus status);
   void RequestFaviconDownload(content::WebContents* web_contents,
                               const GURL& icon_url);
   void OnTabFaviconDownloaded(base::WeakPtr<content::WebContents> web_contents,

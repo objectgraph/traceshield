@@ -79,7 +79,8 @@ content::SSLHostStateDelegate* CleanBrowserContext::GetSSLHostStateDelegate() {
 content::PermissionControllerDelegate*
 CleanBrowserContext::GetPermissionControllerDelegate() {
   if (!permission_manager_) {
-    permission_manager_ = std::make_unique<CleanPermissionManager>();
+    permission_manager_ =
+        std::make_unique<CleanPermissionManager>(off_the_record_);
   }
   return permission_manager_.get();
 }

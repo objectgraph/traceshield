@@ -10,6 +10,7 @@
 #include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
 #include "base/json/json_writer.h"
+#include "base/logging.h"
 #include "base/no_destructor.h"
 #include "base/run_loop.h"
 #include "base/strings/string_util.h"
@@ -18,7 +19,9 @@
 #include "traceshield/adblock/clean_adblock_manager.h"
 #include "traceshield/browser/clean_bookmarks.h"
 #include "traceshield/browser/clean_content_browser_client.h"
+#include "traceshield/browser/clean_media_mac.h"
 #include "traceshield/browser/clean_pinned_tabs.h"
+#include "traceshield/browser/clean_site_permissions.h"
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/browsing_data_filter_builder.h"
 #include "content/public/browser/browsing_data_remover.h"
@@ -202,6 +205,11 @@ class CleanWindow::TabObserver : public content::WebContentsObserver {
     }
   }
 
+  void PrimaryMainFrameRenderProcessGone(
+      base::TerminationStatus status) override {
+    owner_->OnTabRenderProcessGone(web_contents(), status);
+  }
+
  private:
   raw_ptr<CleanWindow> owner_;
   bool using_google_ua_quirk_ = false;
@@ -362,9 +370,10 @@ content::WebContents* CleanWindow::AddTabFromWebContents(
   web_contents->SetDelegate(this);
   auto* renderer_prefs = web_contents->GetMutableRendererPrefs();
   content::UpdateFontRendererPreferencesFromSystemSettings(renderer_prefs);
-  // Prevent WebRTC from enumerating local interfaces or bypassing proxies via UDP.
+  // Keep local/LAN/secondary interfaces hidden from WebRTC fingerprinting
+  // while still letting voice & video calls (Teams, Zoom, Meet) use UDP.
   renderer_prefs->webrtc_ip_handling_policy =
-      blink::mojom::WebRtcIpHandlingPolicy::kDisableNonProxiedUdp;
+      blink::mojom::WebRtcIpHandlingPolicy::kDefaultPublicInterfaceOnly;
   web_contents->SyncRendererPrefs();
 
   auto entry = std::make_unique<TabEntry>();
@@ -926,6 +935,62 @@ void CleanWindow::SetGlobalShieldEnabled(bool enabled) {
   }
 }
 
+bool CleanWindow::IsSiteMicrophoneAllowed() const {
+  content::WebContents* wc = web_contents();
+  if (!wc) {
+    return false;
+  }
+  return CleanSitePermissions::Get()->GetDecisionForURL(
+             wc->GetVisibleURL(), MediaPermissionKind::kMicrophone,
+             is_incognito()) == PermissionDecision::kAllow;
+}
+
+bool CleanWindow::IsSiteCameraAllowed() const {
+  content::WebContents* wc = web_contents();
+  if (!wc) {
+    return false;
+  }
+  return CleanSitePermissions::Get()->GetDecisionForURL(
+             wc->GetVisibleURL(), MediaPermissionKind::kCamera,
+             is_incognito()) == PermissionDecision::kAllow;
+}
+
+void CleanWindow::SetSiteMicrophoneAllowed(bool allowed) {
+  content::WebContents* wc = web_contents();
+  if (!wc) {
+    return;
+  }
+  const GURL& url = wc->GetVisibleURL();
+  if (!url.is_valid() || url.host().empty()) {
+    return;
+  }
+  CleanSitePermissions::Get()->SetDecision(
+      url::Origin::Create(url), MediaPermissionKind::kMicrophone,
+      allowed ? PermissionDecision::kAllow : PermissionDecision::kDeny,
+      is_incognito(), /*persist=*/!is_incognito());
+  PlatformUpdateShieldUI();
+}
+
+void CleanWindow::SetSiteCameraAllowed(bool allowed) {
+  content::WebContents* wc = web_contents();
+  if (!wc) {
+    return;
+  }
+  const GURL& url = wc->GetVisibleURL();
+  if (!url.is_valid() || url.host().empty()) {
+    return;
+  }
+  CleanSitePermissions::Get()->SetDecision(
+      url::Origin::Create(url), MediaPermissionKind::kCamera,
+      allowed ? PermissionDecision::kAllow : PermissionDecision::kDeny,
+      is_incognito(), /*persist=*/!is_incognito());
+  PlatformUpdateShieldUI();
+}
+
+void CleanWindow::OnSitePermissionsChanged() {
+  PlatformUpdateShieldUI();
+}
+
 // static
 void CleanWindow::ClearAllDataForContext(
     content::BrowserContext* browser_context,
@@ -953,6 +1018,9 @@ void CleanWindow::ClearCurrentSiteData() {
   if (!url.is_valid() || url.host().empty()) {
     return;
   }
+  CleanSitePermissions::Get()->ClearForHost(std::string(url.host()),
+                                            is_incognito());
+  PlatformUpdateShieldUI();
 
   auto filter = content::BrowsingDataFilterBuilder::Create(
       content::BrowsingDataFilterBuilder::Mode::kDelete);
@@ -986,6 +1054,8 @@ void CleanWindow::ClearCurrentSiteData() {
 }
 
 void CleanWindow::ClearAllBrowsingData() {
+  CleanSitePermissions::Get()->ClearAll(is_incognito());
+  PlatformUpdateShieldUI();
   base::WeakPtr<content::WebContents> weak_wc =
       web_contents() ? web_contents()->GetWeakPtr() : nullptr;
   ClearAllDataForContext(
@@ -1126,6 +1196,30 @@ bool CleanWindow::ShouldAllowRunningInsecureContent(
     const url::Origin& origin,
     const GURL& resource_url) {
   return false;
+}
+
+bool CleanWindow::CheckMediaAccessPermission(
+    content::RenderFrameHost* render_frame_host,
+    const url::Origin& security_origin,
+    blink::mojom::MediaStreamType type) {
+  if (type == blink::mojom::MediaStreamType::DEVICE_AUDIO_CAPTURE) {
+    return CleanSitePermissions::Get()->GetDecision(
+               security_origin, MediaPermissionKind::kMicrophone,
+               is_incognito()) == PermissionDecision::kAllow;
+  }
+  if (type == blink::mojom::MediaStreamType::DEVICE_VIDEO_CAPTURE) {
+    return CleanSitePermissions::Get()->GetDecision(
+               security_origin, MediaPermissionKind::kCamera,
+               is_incognito()) == PermissionDecision::kAllow;
+  }
+  return false;
+}
+
+void CleanWindow::RequestMediaAccessPermission(
+    content::WebContents* web_contents,
+    const content::MediaStreamRequest& request,
+    content::MediaResponseCallback callback) {
+  HandleMediaAccessPermissionMac(web_contents, request, std::move(callback));
 }
 
 bool CleanWindow::CanEnterFullscreenModeForTab(
@@ -1297,6 +1391,25 @@ void CleanWindow::OnTabFaviconURLUpdated(
   }
   tab->favicon_url = best_url;
   RequestFaviconDownload(source, best_url);
+}
+
+void CleanWindow::OnTabRenderProcessGone(content::WebContents* source,
+                                         base::TerminationStatus status) {
+  TabEntry* tab = FindTab(source);
+  if (!tab) {
+    return;
+  }
+  LOG(ERROR) << "Renderer process exited for "
+             << source->GetVisibleURL().spec()
+             << " (status=" << static_cast<int>(status) << ")";
+  if (!base::StartsWith(tab->title, u"Crashed — ")) {
+    tab->title = tab->title.empty() ? u"Crashed (⌘R to reload)"
+                                    : (u"Crashed — " + tab->title);
+  }
+  if (tab == ActiveTab()) {
+    PlatformSetTitle(tab->title);
+  }
+  PlatformUpdateTabStrip();
 }
 
 void CleanWindow::RequestFaviconDownload(content::WebContents* source,
