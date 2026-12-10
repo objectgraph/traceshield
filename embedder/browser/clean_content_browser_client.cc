@@ -233,6 +233,10 @@ void CleanContentBrowserClient::ConfigureNetworkContextParams(
       base::DeletePathRecursively(legacy_cache);
     }
 
+    // Atomically re-encrypt any legacy pre-160 plaintext cookies in-place to
+    // AES-256-GCM (+ VACUUM) before the Network Service opens the Cookies DB.
+    storage_encryption_->MigrateLegacyPlaintextCookies(base_path);
+
     network_context_params->enable_encrypted_cookies = true;
     network_context_params->cookie_encryption_provider =
         storage_encryption_->BindCookieEncryptionProvider();

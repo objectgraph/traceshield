@@ -9,14 +9,20 @@
 #include <vector>
 
 #include "base/command_line.h"
+#include "base/containers/span.h"
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
 #include "base/logging.h"
+#include "base/strings/strcat.h"
 #include "components/os_crypt/async/browser/key_provider.h"
 #include "components/os_crypt/async/browser/os_crypt_async.h"
 #include "components/os_crypt/async/common/algorithm.mojom.h"
 #include "components/os_crypt/async/common/encryptor.h"
 #include "crypto/random.h"
+#include "crypto/sha2.h"
+#include "sql/database.h"
+#include "sql/statement.h"
+#include "sql/transaction.h"
 
 namespace clean_engine {
 
@@ -220,6 +226,129 @@ void CleanStorageEncryption::OnEncryptorReadyForCache(
   }
 
   std::move(callback).Run(encrypted_cache_key_, std::move(encryptor));
+}
+
+void CleanStorageEncryption::MigrateLegacyPlaintextCookies(
+    const base::FilePath& base_path) {
+  // Obtain the encryptor synchronously (CleanKeychainKeyProvider runs inline).
+  scoped_refptr<os_crypt_async::Encryptor> encryptor;
+  os_crypt_async_->GetInstance(base::BindOnce(
+      [](scoped_refptr<os_crypt_async::Encryptor>* out,
+         scoped_refptr<os_crypt_async::Encryptor> inst) {
+        *out = std::move(inst);
+      },
+      &encryptor));
+  if (!encryptor || !encryptor->IsEncryptionAvailable()) {
+    LOG(WARNING) << "Skipping legacy cookie migration: encryptor unavailable.";
+    return;
+  }
+
+  const base::FilePath candidates[] = {
+      base_path.Append(FILE_PATH_LITERAL("Cookies")),
+      base_path.Append(FILE_PATH_LITERAL("Network"))
+          .Append(FILE_PATH_LITERAL("Cookies")),
+  };
+
+  for (const base::FilePath& db_path : candidates) {
+    std::optional<int64_t> file_size = base::GetFileSize(db_path);
+    if (!file_size.has_value() || *file_size <= 0) {
+      continue;
+    }
+
+    sql::Database db(sql::DatabaseOptions(), sql::Database::Tag("Cookie"));
+    if (!db.Open(db_path)) {
+      LOG(WARNING) << "Could not open Cookies DB for migration: "
+                   << db_path.value();
+      continue;
+    }
+    if (!db.DoesTableExist("cookies")) {
+      continue;
+    }
+
+    // Fast path: exit immediately (<0.5 ms) when no plaintext rows remain.
+    sql::Statement count_stmt(db.GetUniqueStatement(
+        "SELECT COUNT(*) FROM cookies "
+        "WHERE value != '' AND (encrypted_value IS NULL OR "
+        "length(encrypted_value) = 0)"));
+    if (!count_stmt.is_valid() || !count_stmt.Step() ||
+        count_stmt.ColumnInt64(0) == 0) {
+      continue;
+    }
+    count_stmt.Clear();
+
+    struct PendingRow {
+      int64_t rowid;
+      std::vector<uint8_t> encrypted;
+    };
+    std::vector<PendingRow> updates;
+
+    {
+      sql::Statement select_stmt(db.GetUniqueStatement(
+          "SELECT rowid, host_key, value FROM cookies "
+          "WHERE value != '' AND (encrypted_value IS NULL OR "
+          "length(encrypted_value) = 0)"));
+      if (!select_stmt.is_valid()) {
+        continue;
+      }
+      while (select_stmt.Step()) {
+        int64_t rowid = select_stmt.ColumnInt64(0);
+        std::string host_key = select_stmt.ColumnString(1);
+        std::string value = select_stmt.ColumnString(2);
+        // Match Chromium v24 SQLitePersistentCookieStore format exactly:
+        // AES-256-GCM(SHA256(host_key) || value).
+        std::string payload =
+            base::StrCat({crypto::SHA256HashString(host_key), value});
+        std::optional<std::vector<uint8_t>> ciphertext =
+            encryptor->EncryptString(payload);
+        if (!ciphertext.has_value()) {
+          LOG(WARNING) << "Failed to encrypt legacy cookie rowid=" << rowid;
+          continue;
+        }
+        updates.push_back({rowid, std::move(*ciphertext)});
+      }
+    }
+
+    if (updates.empty()) {
+      continue;
+    }
+
+    sql::Transaction tx(&db);
+    if (!tx.Begin()) {
+      LOG(WARNING) << "Could not begin transaction for cookie migration.";
+      continue;
+    }
+
+    sql::Statement update_stmt(db.GetUniqueStatement(
+        "UPDATE cookies SET encrypted_value = ?, value = '' WHERE rowid = ?"));
+    bool all_ok = update_stmt.is_valid();
+    for (const PendingRow& row : updates) {
+      if (!all_ok) {
+        break;
+      }
+      update_stmt.Reset(/*clear_bound_vars=*/true);
+      update_stmt.BindBlob(0, row.encrypted);
+      update_stmt.BindInt64(1, row.rowid);
+      if (!update_stmt.Run()) {
+        all_ok = false;
+      }
+    }
+    update_stmt.Clear();
+
+    if (!all_ok || !tx.Commit()) {
+      LOG(WARNING) << "Cookie encryption migration rolled back for "
+                   << db_path.value();
+      continue;
+    }
+
+    // Rewrite SQLite file to purge old plaintext bytes from freelist pages.
+    if (!db.Execute("VACUUM")) {
+      LOG(WARNING) << "VACUUM after cookie migration failed for "
+                   << db_path.value();
+    }
+    LOG(INFO) << "TraceShield migrated " << updates.size()
+              << " legacy plaintext cookies to AES-256-GCM (" << db_path.value()
+              << ")";
+  }
 }
 
 }  // namespace clean_engine

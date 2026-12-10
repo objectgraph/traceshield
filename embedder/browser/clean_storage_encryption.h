@@ -45,6 +45,12 @@ class CleanStorageEncryption
   mojo::PendingRemote<network::mojom::CacheEncryptionProvider>
   BindCacheEncryptionProvider();
 
+  // Atomically migrates any legacy pre-160 plaintext cookie rows (`value != ''`
+  // with empty `encrypted_value`) in-place to Chromium v24 `ts1` AES-256-GCM
+  // (`SHA256(host_key) + value`) and runs `VACUUM` so no plaintext remains on
+  // disk. Must be called before the Network Service opens the Cookies DB.
+  void MigrateLegacyPlaintextCookies(const base::FilePath& base_path);
+
   // network::mojom::CookieEncryptionProvider:
   void GetEncryptor(GetEncryptorCallback callback) override;
 

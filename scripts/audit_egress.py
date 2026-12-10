@@ -208,6 +208,7 @@ class CapturingProxyHandler(http.server.BaseHTTPRequestHandler):
 class TestPageHandler(http.server.BaseHTTPRequestHandler):
     report_received: dict | None = None
     received_page_path: str | None = None
+    received_cookie_header: str | None = None
     report_event = threading.Event()
 
     def log_message(self, format: str, *args) -> None:
@@ -216,6 +217,7 @@ class TestPageHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if self.path == "/" or self.path.startswith("/?"):
             TestPageHandler.received_page_path = self.path
+            TestPageHandler.received_cookie_header = self.headers.get("Cookie", "")
             body = TEST_PAGE_HTML.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -342,6 +344,35 @@ def main() -> int:
     threading.Thread(target=proxy_server.serve_forever, daemon=True).start()
 
     profile_dir = tempfile.mkdtemp(prefix="traceshield-audit-")
+    # Pre-seed a legacy Chromium v24 plaintext cookie to prove zero-logout
+    # automatic in-place AES-256-GCM migration + VACUUM on startup.
+    seed_db = os.path.join(profile_dir, "Cookies")
+    conn = sqlite3.connect(seed_db)
+    conn.execute("CREATE TABLE meta(key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR)")
+    conn.execute("INSERT INTO meta VALUES ('mmap_status', '-1'), ('version', '24'), ('last_compatible_version', '24')")
+    conn.execute(
+        "CREATE TABLE cookies(creation_utc INTEGER NOT NULL,host_key TEXT NOT NULL,top_frame_site_key TEXT NOT NULL,"
+        "name TEXT NOT NULL,value TEXT NOT NULL,encrypted_value BLOB NOT NULL,path TEXT NOT NULL,"
+        "expires_utc INTEGER NOT NULL,is_secure INTEGER NOT NULL,is_httponly INTEGER NOT NULL,"
+        "last_access_utc INTEGER NOT NULL,has_expires INTEGER NOT NULL,is_persistent INTEGER NOT NULL,"
+        "priority INTEGER NOT NULL,samesite INTEGER NOT NULL,source_scheme INTEGER NOT NULL,"
+        "source_port INTEGER NOT NULL,last_update_utc INTEGER NOT NULL,source_type INTEGER NOT NULL,"
+        "has_cross_site_ancestor INTEGER NOT NULL)"
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX cookies_unique_index ON cookies(host_key, top_frame_site_key, "
+        "has_cross_site_ancestor, name, path, source_scheme, source_port)"
+    )
+    now_chrome_us = int((time.time() + 11644473600) * 1_000_000)
+    exp_chrome_us = now_chrome_us + 3600 * 1_000_000
+    conn.execute(
+        "INSERT INTO cookies VALUES (?, '127.0.0.1', '', 'legacy_login_token', 'LEGACY_PLAINTEXT_CANARY_555', "
+        "X'', '/', ?, 0, 0, ?, 1, 1, 1, -1, 1, ?, ?, 0, 0)",
+        (now_chrome_us, exp_chrome_us, now_chrome_us, test_port, now_chrome_us),
+    )
+    conn.commit()
+    conn.close()
+
     url = f"http://127.0.0.1:{test_port}/?ok=1&utm_source=tracker&fbclid=abc123&gclid=xyz"
 
     cmd = [
@@ -445,21 +476,32 @@ def main() -> int:
     )
     cache_dir = os.path.join(profile_dir, "EncryptedCache")
     cookie_encrypted_ok = False
+    legacy_migrated_ok = False
     cookie_plaintext_found = False
     if os.path.exists(cookies_db) and os.path.getsize(cookies_db) > 0:
         raw_db = open(cookies_db, "rb").read()
-        if b"COOKIE_PLAINTEXT_CANARY_987654" in raw_db:
+        if b"COOKIE_PLAINTEXT_CANARY_987654" in raw_db or b"LEGACY_PLAINTEXT_CANARY_555" in raw_db:
             cookie_plaintext_found = True
         try:
             conn = sqlite3.connect(cookies_db)
             row = conn.execute(
                 "SELECT value, encrypted_value FROM cookies WHERE name = 'ts_secret_cookie'"
             ).fetchone()
+            leg = conn.execute(
+                "SELECT value, encrypted_value FROM cookies WHERE name = 'legacy_login_token'"
+            ).fetchone()
             conn.close()
             if row and row[0] == "" and isinstance(row[1], (bytes, bytearray)) and row[1].startswith(b"ts1"):
                 cookie_encrypted_ok = True
+            if leg and leg[0] == "" and isinstance(leg[1], (bytes, bytearray)) and leg[1].startswith(b"ts1"):
+                legacy_migrated_ok = True
         except Exception as exc:
             print(f"Cookie DB check error: {exc}")
+
+    legacy_cookie_sent = "legacy_login_token=LEGACY_PLAINTEXT_CANARY_555" in (TestPageHandler.received_cookie_header or "")
+    print(f"Legacy plaintext cookie zero-logout migration: sent_to_server={legacy_cookie_sent}, encrypted_on_disk={legacy_migrated_ok}")
+    if not legacy_cookie_sent or not legacy_migrated_ok:
+        failures.append(f"Legacy cookie migration failed (sent={legacy_cookie_sent}, encrypted={legacy_migrated_ok})")
 
     cache_files = 0
     cache_plaintext_found = False
