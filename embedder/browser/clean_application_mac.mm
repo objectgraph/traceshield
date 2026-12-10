@@ -38,6 +38,13 @@
   [super sendEvent:event];
 }
 
+- (void)terminate:(id)sender {
+  // Unwind Chromium's RunLoop cleanly instead of AppKit's abrupt exit(0) so
+  // BrowserMainLoop flushes encrypted SQLite cookies and HTTP cache metadata
+  // cleanly to disk on ⌘Q, Sparkle restart, or SIGTERM.
+  clean_engine::CleanWindow::Shutdown();
+}
+
 - (IBAction)newDocument:(id)sender {
   auto* client = clean_engine::CleanContentBrowserClient::Get();
   if (client && client->browser_context()) {

@@ -17,7 +17,7 @@ assert(is_mac, "traceshield currently targets macOS")
 traceshield_product_name = "TraceShield"
 traceshield_framework_name = "$traceshield_product_name Framework"
 traceshield_helper_name = "$traceshield_product_name Helper"
-traceshield_mac_helpers = content_mac_helpers + content_mac_aperitif_helpers
+traceshield_mac_helpers = content_mac_helpers
 
 config("traceshield_warnings") {
   if (is_clang && is_mac) {
@@ -60,6 +60,8 @@ static_library("traceshield_lib") {
     "browser/clean_pinned_tabs.h",
     "browser/clean_site_permissions.cc",
     "browser/clean_site_permissions.h",
+    "browser/clean_storage_encryption.h",
+    "browser/clean_storage_encryption.mm",
     "browser/clean_updater_mac.h",
     "browser/clean_updater_mac.mm",
     "browser/clean_webauthn_mac.h",
@@ -105,6 +107,8 @@ static_library("traceshield_lib") {
     "//components/input",
     "//components/keyed_service/content",
     "//components/keyed_service/core",
+    "//components/os_crypt/async/browser",
+    "//components/os_crypt/async/common",
     "//content:content_resources",
     "//crypto",
     "//device/fido",

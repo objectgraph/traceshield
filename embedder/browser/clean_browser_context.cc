@@ -85,11 +85,6 @@ CleanBrowserContext::GetPermissionControllerDelegate() {
   return permission_manager_.get();
 }
 
-content::ReduceAcceptLanguageControllerDelegate*
-CleanBrowserContext::GetReduceAcceptLanguageControllerDelegate() {
-  return nullptr;
-}
-
 content::ClientHintsControllerDelegate*
 CleanBrowserContext::GetClientHintsControllerDelegate() {
   if (!client_hints_delegate_) {

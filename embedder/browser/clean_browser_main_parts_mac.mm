@@ -3,6 +3,8 @@
 #include "traceshield/browser/clean_updater_mac.h"
 
 #import <Cocoa/Cocoa.h>
+#include <dispatch/dispatch.h>
+#include <signal.h>
 
 #include "base/strings/sys_string_conversions.h"
 
@@ -213,6 +215,20 @@ NSMenu* BuildMainMenu() {
 void CleanBrowserMainParts::PreCreateMainMessageLoop() {
   [NSApplication.sharedApplication setMainMenu:BuildMainMenu()];
   CleanUpdater::InitializeIfAutoCheckEnabled();
+
+  // Handle SIGTERM gracefully so Chromium flushes encrypted SQLite cookies and
+  // HTTP cache metadata cleanly on system logout or automated shutdown.
+  signal(SIGTERM, SIG_IGN);
+  static dispatch_source_t sigterm_source = nullptr;
+  if (!sigterm_source) {
+    sigterm_source = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL,
+                                            SIGTERM, 0,
+                                            dispatch_get_main_queue());
+    dispatch_source_set_event_handler(sigterm_source, ^{
+      [NSApplication.sharedApplication terminate:nil];
+    });
+    dispatch_resume(sigterm_source);
+  }
 }
 
 }  // namespace clean_engine

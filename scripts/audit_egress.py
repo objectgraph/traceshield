@@ -22,6 +22,7 @@ import json
 import os
 import signal
 import socketserver
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -218,13 +219,16 @@ class TestPageHandler(http.server.BaseHTTPRequestHandler):
             body = TEST_PAGE_HTML.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Set-Cookie", "ts_secret_cookie=COOKIE_PLAINTEXT_CANARY_987654; Path=/; Max-Age=3600")
+            self.send_header("Cache-Control", "public, max-age=3600")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
         elif self.path == "/ok.js":
-            body = b"window.__CLEAN_LOCAL_OK__ = true;\n"
+            body = b"/* CACHE_PLAINTEXT_CANARY_987654 */\nwindow.__CLEAN_LOCAL_OK__ = true;\n"
             self.send_response(200)
             self.send_header("Content-Type", "application/javascript")
+            self.send_header("Cache-Control", "public, max-age=3600")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -346,6 +350,7 @@ def main() -> int:
         f"--proxy-server=http://127.0.0.1:{proxy_port}",
         "--proxy-bypass-list=127.0.0.1;localhost",
         "--deny-media-prompts",
+        "--ephemeral-encryption-key",
         url,
     ]
     print(f"Launching: {' '.join(cmd)}")
@@ -428,6 +433,55 @@ def main() -> int:
                 failures.append(f"Ad/tracker {key} was NOT blocked (status={ab.get(key)!r})")
         if not ab.get("benignLocalExecuted"):
             failures.append("Benign local script /ok.js did not execute")
+
+    # Verify on-disk AES-256-GCM encryption for BOTH Cookies and EncryptedCache
+    cookies_candidates = [
+        os.path.join(profile_dir, "Network", "Cookies"),
+        os.path.join(profile_dir, "Cookies"),
+    ]
+    cookies_db = next(
+        (p for p in cookies_candidates if os.path.exists(p) and os.path.getsize(p) > 0),
+        cookies_candidates[0],
+    )
+    cache_dir = os.path.join(profile_dir, "EncryptedCache")
+    cookie_encrypted_ok = False
+    cookie_plaintext_found = False
+    if os.path.exists(cookies_db) and os.path.getsize(cookies_db) > 0:
+        raw_db = open(cookies_db, "rb").read()
+        if b"COOKIE_PLAINTEXT_CANARY_987654" in raw_db:
+            cookie_plaintext_found = True
+        try:
+            conn = sqlite3.connect(cookies_db)
+            row = conn.execute(
+                "SELECT value, encrypted_value FROM cookies WHERE name = 'ts_secret_cookie'"
+            ).fetchone()
+            conn.close()
+            if row and row[0] == "" and isinstance(row[1], (bytes, bytearray)) and row[1].startswith(b"ts1"):
+                cookie_encrypted_ok = True
+        except Exception as exc:
+            print(f"Cookie DB check error: {exc}")
+
+    cache_files = 0
+    cache_plaintext_found = False
+    if os.path.isdir(cache_dir):
+        for root_dir, _, files in os.walk(cache_dir):
+            for fn in files:
+                fp = os.path.join(root_dir, fn)
+                cache_files += 1
+                try:
+                    data = open(fp, "rb").read()
+                    if b"CACHE_PLAINTEXT_CANARY_987654" in data or b"CleanEngine Shield" in data:
+                        cache_plaintext_found = True
+                except OSError:
+                    pass
+
+    print(f"On-disk cookie encryption (ts1 AES-256-GCM): ok={cookie_encrypted_ok}, plaintext_leak={cookie_plaintext_found}")
+    print(f"On-disk HTTP cache encryption (EncryptedCache): files={cache_files}, plaintext_leak={cache_plaintext_found}")
+
+    if cookie_plaintext_found or not cookie_encrypted_ok:
+        failures.append(f"Cookie encryption check failed (ok={cookie_encrypted_ok}, plaintext_leak={cookie_plaintext_found})")
+    if cache_plaintext_found or cache_files == 0:
+        failures.append(f"Encrypted HTTP cache check failed (files={cache_files}, plaintext_leak={cache_plaintext_found})")
 
     if failures:
         print("\nAUDIT FAILED:")

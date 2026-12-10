@@ -14,6 +14,7 @@ namespace clean_engine {
 
 class CleanBrowserContext;
 class CleanBrowserMainParts;
+class CleanStorageEncryption;
 class CleanWebAuthenticationDelegate;
 
 class CleanContentBrowserClient : public content::ContentBrowserClient {
@@ -66,7 +67,9 @@ class CleanContentBrowserClient : public content::ContentBrowserClient {
       network::mojom::URLLoaderFactoryOverridePtr* factory_override,
       scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner,
       bool is_for_network_service) override;
-  bool WillInterceptWebSocket(content::RenderFrameHost* frame) override;
+  bool WillInterceptWebSocket(
+      content::RenderFrameHost* frame,
+      content::BrowserContext* browser_context) override;
   void CreateWebSocket(
       content::RenderFrameHost* frame,
       WebSocketFactory factory,
@@ -99,6 +102,7 @@ class CleanContentBrowserClient : public content::ContentBrowserClient {
  private:
   raw_ptr<CleanBrowserMainParts, DanglingUntriaged> browser_main_parts_ =
       nullptr;
+  std::unique_ptr<CleanStorageEncryption> storage_encryption_;
   std::unique_ptr<CleanWebAuthenticationDelegate> web_authentication_delegate_;
 };
 

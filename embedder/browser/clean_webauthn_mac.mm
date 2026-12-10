@@ -539,12 +539,12 @@ void CleanAuthenticatorRequestDelegate::ConfigureDiscoveries(
   crypto::RandBytes(qr_key);
   qr_url_ = device::cablev2::qr::Encode(qr_key, request_type);
 
-  fido_discovery_factory->set_cable_data(request_type, qr_key);
+  fido_discovery_factory->set_cable_data(
+      request_type, qr_key,
+      base::BindRepeating(&GetNetworkContextForRFH, render_frame_host_id_));
   fido_discovery_factory->set_cable_event_callback(
       base::BindRepeating(&CleanAuthenticatorRequestDelegate::OnCableEvent,
                           weak_factory_.GetWeakPtr()));
-  fido_discovery_factory->set_network_context_factory(
-      base::BindRepeating(&GetNetworkContextForRFH, render_frame_host_id_));
 
   if (NSWindow* window = HostWindowForRFH(GetRenderFrameHost())) {
     fido_discovery_factory->set_nswindow(base::apple::WeakNSWindow(window));

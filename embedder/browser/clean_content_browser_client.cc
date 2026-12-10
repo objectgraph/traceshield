@@ -6,11 +6,13 @@
 #include <vector>
 
 #include "base/feature_list.h"
+#include "base/files/file_util.h"
 #include "base/memory/weak_ptr.h"
 #include "traceshield/adblock/adblock_url_loader_factory.h"
 #include "traceshield/adblock/clean_adblock_manager.h"
 #include "traceshield/browser/clean_browser_context.h"
 #include "traceshield/browser/clean_browser_main_parts.h"
+#include "traceshield/browser/clean_storage_encryption.h"
 #include "traceshield/browser/clean_webauthn_mac.h"
 #include "traceshield/browser/clean_window.h"
 #include "components/embedder_support/user_agent_utils.h"
@@ -207,16 +209,37 @@ void CleanContentBrowserClient::ConfigureNetworkContextParams(
   network_context_params->accept_language =
       net::HttpUtil::GenerateAcceptLanguageHeader(GetAcceptLangs(context));
   network_context_params->enable_zstd = true;
-  network_context_params->enable_encrypted_cookies = false;
   network_context_params->http_cache_enabled = true;
 
   // Persist cookies, HSTS, and HTTP cache strictly locally on disk for normal
-  // profiles; keep Incognito (off-the-record) sessions 100% in-memory.
+  // profiles — with macOS Keychain AES-256-GCM encryption for BOTH cookies and
+  // the HTTP disk cache. Keep Incognito (off-the-record) sessions 100%
+  // in-memory.
   if (!in_memory && context && !context->IsOffTheRecord()) {
     base::FilePath base_path = context->GetPath();
     if (!relative_partition_path.empty()) {
       base_path = base_path.Append(relative_partition_path);
     }
+
+    if (!storage_encryption_) {
+      storage_encryption_ =
+          std::make_unique<CleanStorageEncryption>(context->GetPath());
+    }
+
+    // Remove any legacy unencrypted Cache/ folder from pre-encryption builds so
+    // no plaintext cached web resources remain on disk.
+    base::FilePath legacy_cache = base_path.Append(FILE_PATH_LITERAL("Cache"));
+    if (base::DirectoryExists(legacy_cache)) {
+      base::DeletePathRecursively(legacy_cache);
+    }
+
+    network_context_params->enable_encrypted_cookies = true;
+    network_context_params->cookie_encryption_provider =
+        storage_encryption_->BindCookieEncryptionProvider();
+    network_context_params->enable_encrypted_http_cache = true;
+    network_context_params->encryption_provider =
+        storage_encryption_->BindCacheEncryptionProvider();
+
     network_context_params->file_paths =
         network::mojom::NetworkContextFilePaths::New();
     network_context_params->file_paths->data_directory =
@@ -224,7 +247,7 @@ void CleanContentBrowserClient::ConfigureNetworkContextParams(
     network_context_params->file_paths->unsandboxed_data_path = base_path;
     network_context_params->file_paths->http_cache_directory =
         network::TransferableDirectory(
-            base_path.Append(FILE_PATH_LITERAL("Cache")));
+            base_path.Append(FILE_PATH_LITERAL("EncryptedCache")));
     network_context_params->file_paths->cookie_database_name =
         base::FilePath(FILE_PATH_LITERAL("Cookies"));
     network_context_params->file_paths->http_server_properties_file_name =
@@ -232,6 +255,9 @@ void CleanContentBrowserClient::ConfigureNetworkContextParams(
     network_context_params->file_paths->transport_security_persister_file_name =
         base::FilePath(FILE_PATH_LITERAL("TransportSecurity"));
     network_context_params->restore_old_session_cookies = false;
+  } else {
+    network_context_params->enable_encrypted_cookies = false;
+    network_context_params->enable_encrypted_http_cache = false;
   }
 }
 
@@ -289,7 +315,8 @@ void CleanContentBrowserClient::WillCreateURLLoaderFactory(
 }
 
 bool CleanContentBrowserClient::WillInterceptWebSocket(
-    content::RenderFrameHost* frame) {
+    content::RenderFrameHost* frame,
+    content::BrowserContext* browser_context) {
   return CleanAdblockManager::Get()->IsGlobalEnabled();
 }
 
