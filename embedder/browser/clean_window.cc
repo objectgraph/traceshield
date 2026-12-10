@@ -9,14 +9,16 @@
 #include "base/command_line.h"
 #include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
-#include "base/json/json_writer.h"
 #include "base/logging.h"
 #include "base/no_destructor.h"
 #include "base/run_loop.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/values.h"
+#include "mojo/public/cpp/bindings/associated_remote.h"
+#include "third_party/blink/public/common/associated_interfaces/associated_interface_provider.h"
 #include "traceshield/adblock/clean_adblock_manager.h"
+#include "traceshield/common/clean_adblock.mojom.h"
 #include "traceshield/browser/clean_bookmarks.h"
 #include "traceshield/browser/clean_content_browser_client.h"
 #include "traceshield/browser/clean_media_mac.h"
@@ -38,7 +40,6 @@
 #include "content/public/browser/site_instance.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
-#include "content/public/common/isolated_world_ids.h"
 #include "content/public/common/url_constants.h"
 #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
 #include "third_party/blink/public/common/page/page_zoom.h"
@@ -56,8 +57,6 @@ namespace {
 constexpr int kDefaultWindowWidth = 1200;
 constexpr int kDefaultWindowHeight = 800;
 constexpr size_t kMaxBlockedEntriesPerPage = 60;
-constexpr int32_t kCleanAdblockIsolatedWorldId =
-    content::ISOLATED_WORLD_ID_CONTENT_END + 1;
 
 base::OnceClosure* g_quit_closure = nullptr;
 std::vector<raw_ptr<CleanWindow>>* g_windows = nullptr;
@@ -161,6 +160,39 @@ class CleanWindow::TabObserver : public content::WebContentsObserver {
       handle->SetIsOverridingUserAgent(false);
       using_google_ua_quirk_ = false;
     }
+  }
+
+  void ReadyToCommitNavigation(content::NavigationHandle* handle) override {
+    if (handle->IsSameDocument()) {
+      return;
+    }
+    const GURL& nav_url = handle->GetURL();
+    if (!nav_url.is_valid() || !nav_url.SchemeIsHTTPOrHTTPS()) {
+      return;
+    }
+    content::RenderFrameHost* rfh = handle->GetRenderFrameHost();
+    if (!rfh) {
+      return;
+    }
+
+    // Respect per-site Shield pause on the top-level document for both main
+    // frames and subframes.
+    GURL top_url = handle->IsInPrimaryMainFrame()
+                       ? nav_url
+                       : web_contents()->GetLastCommittedURL();
+    if (!top_url.is_valid()) {
+      top_url = nav_url;
+    }
+
+    CleanAdblockManager::CosmeticResources res;
+    if (CleanAdblockManager::Get()->IsActiveForUrl(top_url)) {
+      res = CleanAdblockManager::Get()->GetCosmeticResources(nav_url);
+    }
+
+    mojo::AssociatedRemote<mojom::CleanAdblockRenderer> renderer;
+    rfh->GetRemoteAssociatedInterfaces()->GetInterface(&renderer);
+    renderer->SetPageResources(nav_url.spec(), res.hide_css,
+                               res.injected_script, res.procedural_json);
   }
 
   void DidFinishNavigation(content::NavigationHandle* handle) override {
@@ -555,6 +587,140 @@ void CleanWindow::DuplicateTab(size_t index) {
   const GURL& url = tabs_[index]->web_contents->GetVisibleURL();
   AddTab(url.is_valid() ? url : GURL(url::kAboutBlankURL), nullptr,
          /*select=*/true);
+}
+
+std::unique_ptr<CleanWindow::TabEntry> CleanWindow::DetachTabEntry(
+    size_t index) {
+  if (index >= tabs_.size()) {
+    return nullptr;
+  }
+  const bool was_pinned = tabs_[index]->is_pinned;
+  std::unique_ptr<TabEntry> entry = std::move(tabs_[index]);
+  tabs_.erase(tabs_.begin() + static_cast<ptrdiff_t>(index));
+
+  if (entry && entry->web_contents) {
+    if (entry->web_contents.get() == fullscreen_web_contents_.get()) {
+      fullscreen_web_contents_ = nullptr;
+      PlatformSetTabFullscreen(false);
+    }
+    PlatformDetachTabView(entry->web_contents.get());
+    entry->observer.reset();
+    entry->web_contents->SetDelegate(nullptr);
+  }
+
+  if (was_pinned) {
+    PersistPinnedTabs();
+  }
+
+  if (!tabs_.empty()) {
+    if (active_tab_index_ >= tabs_.size()) {
+      active_tab_index_ = tabs_.size() - 1;
+    } else if (index < active_tab_index_) {
+      --active_tab_index_;
+    }
+    SelectTab(active_tab_index_);
+  }
+  return entry;
+}
+
+void CleanWindow::AttachTabEntry(std::unique_ptr<TabEntry> entry, bool select) {
+  if (!entry || !entry->web_contents) {
+    return;
+  }
+  content::WebContents* raw_wc = entry->web_contents.get();
+  raw_wc->SetDelegate(this);
+  entry->observer = std::make_unique<TabObserver>(this, raw_wc);
+  entry->is_pinned = false;
+
+  const size_t new_index = tabs_.size();
+  tabs_.push_back(std::move(entry));
+
+  const bool should_show = select || tabs_.size() == 1;
+  PlatformAttachTabView(raw_wc, should_show);
+  if (should_show) {
+    SelectTab(new_index);
+  } else {
+    raw_wc->WasHidden();
+    PlatformUpdateTabStrip();
+  }
+}
+
+CleanWindow* CleanWindow::MoveTabToNewWindow(size_t index) {
+  if (index >= tabs_.size() || tabs_.size() <= 1) {
+    return nullptr;
+  }
+  gfx::Size size = PlatformContentSize();
+  if (size.IsEmpty()) {
+    size = gfx::Size(kDefaultWindowWidth, kDefaultWindowHeight);
+  }
+
+  CleanWindow* new_win = new CleanWindow(browser_context_);
+  new_win->PlatformCreateWindow(size);
+  new_win->PlatformPositionNearWindow(this);
+
+  std::unique_ptr<TabEntry> entry = DetachTabEntry(index);
+  if (!entry) {
+    new_win->Close();
+    return nullptr;
+  }
+  new_win->AttachTabEntry(std::move(entry), /*select=*/true);
+  new_win->PlatformActivate(new_win->web_contents());
+  for (CleanWindow* w : windows()) {
+    w->PlatformUpdateTabStrip();
+  }
+  return new_win;
+}
+
+CleanWindow* CleanWindow::MoveActiveTabToNewWindow() {
+  return MoveTabToNewWindow(active_tab_index_);
+}
+
+bool CleanWindow::MoveTabToWindow(size_t index, CleanWindow* target) {
+  if (!target || target == this || target->browser_context_ != browser_context_ ||
+      index >= tabs_.size()) {
+    return false;
+  }
+  const bool was_last_tab = (tabs_.size() == 1);
+  std::unique_ptr<TabEntry> entry = DetachTabEntry(index);
+  if (!entry) {
+    return false;
+  }
+  target->AttachTabEntry(std::move(entry), /*select=*/true);
+  target->PlatformActivate(target->web_contents());
+  if (was_last_tab) {
+    Close();
+  }
+  for (CleanWindow* w : windows()) {
+    w->PlatformUpdateTabStrip();
+  }
+  return true;
+}
+
+void CleanWindow::ReorderTab(size_t from_index, size_t to_index) {
+  if (from_index >= tabs_.size() || to_index >= tabs_.size() ||
+      from_index == to_index) {
+    return;
+  }
+  // Keep pinned and unpinned tabs within their respective groups.
+  if (tabs_[from_index]->is_pinned != tabs_[to_index]->is_pinned) {
+    return;
+  }
+  const bool moved_pinned = tabs_[from_index]->is_pinned;
+  TabEntry* active_ptr = ActiveTab();
+  std::unique_ptr<TabEntry> entry = std::move(tabs_[from_index]);
+  tabs_.erase(tabs_.begin() + static_cast<ptrdiff_t>(from_index));
+  tabs_.insert(tabs_.begin() + static_cast<ptrdiff_t>(to_index),
+               std::move(entry));
+  for (size_t i = 0; i < tabs_.size(); ++i) {
+    if (tabs_[i].get() == active_ptr) {
+      active_tab_index_ = i;
+      break;
+    }
+  }
+  if (moved_pinned) {
+    PersistPinnedTabs();
+  }
+  PlatformUpdateTabStrip();
 }
 
 void CleanWindow::PersistPinnedTabs() const {
@@ -1293,6 +1459,14 @@ void CleanWindow::OnTabPrimaryPageChanged(content::WebContents* source,
   }
   if (source == web_contents()) {
     UpdateNavigationControls();
+    // Cross-site navigations swap in a new RenderWidgetHostView on commit.
+    // Focus it so page autofocus inputs (e.g. Google's search box) get the
+    // blinking cursor immediately, unless the user is typing in the URL bar
+    // or on a fresh about:blank tab.
+    if (!PlatformIsURLBarFocused() && url.is_valid() &&
+        url.spec() != url::kAboutBlankURL) {
+      PlatformFocusWebContents(source);
+    }
   }
   PlatformUpdateTabStrip();
 }
@@ -1320,34 +1494,10 @@ void CleanWindow::OnTabDOMContentLoaded(
       }
     }
   }
-
-  std::string css = CleanAdblockManager::Get()->GetCosmeticCSS(url);
-  if (css.empty()) {
-    return;
-  }
-
-  std::optional<std::string> json_css = base::WriteJson(base::Value(css));
-  if (!json_css.has_value()) {
-    return;
-  }
-
-  std::string script =
-      "(() => {"
-      "  const id = '__clean_engine_cosmetic__';"
-      "  let el = document.getElementById(id);"
-      "  if (!el) {"
-      "    el = document.createElement('style');"
-      "    el.id = id;"
-      "    (document.head || document.documentElement).appendChild(el);"
-      "  }"
-      "  el.textContent = " +
-      *json_css +
-      ";"
-      "})();";
-
-  render_frame_host->ExecuteJavaScriptInIsolatedWorld(
-      base::UTF8ToUTF16(script), base::NullCallback(),
-      kCleanAdblockIsolatedWorldId);
+  // Cosmetic CSS and MAIN-world scriptlets are pushed at
+  // ReadyToCommitNavigation and applied at document_start via
+  // CleanContentRendererClient::RunScriptsAtDocumentStart (zero FOUC, zero DOM
+  // <style> tag).
 }
 
 void CleanWindow::OnTabFaviconURLUpdated(

@@ -20,7 +20,18 @@ class CleanAdblockManager {
  public:
   struct CheckResult {
     bool should_block = false;
+    // data:<mime>;base64,... surrogate response body when a `$redirect=` or
+    // `$redirect-rule=` rule matched a blocked request.
+    std::string redirect_data_url;
+    // Rewritten URL when a `$removeparam=` rule stripped tracking parameters.
     GURL rewritten_url;
+  };
+
+  struct CosmeticResources {
+    std::string hide_css;
+    std::string injected_script;
+    std::string procedural_json;
+    bool generichide = false;
   };
 
   static CleanAdblockManager* Get();
@@ -28,18 +39,30 @@ class CleanAdblockManager {
   CleanAdblockManager(const CleanAdblockManager&) = delete;
   CleanAdblockManager& operator=(const CleanAdblockManager&) = delete;
 
-  // Loads the local compiled filter snapshot (filters.dat) once at startup.
-  // Never performs any network request.
+  // Loads the local compiled filter snapshot (filters.dat) and scriptlet /
+  // surrogate bundle (resources.json) once at startup. Never performs any
+  // network request.
   void Initialize();
 
   // Thread-safe network check against adblock-rust (EasyList + EasyPrivacy +
-  // AdGuard + Peter Lowe).
+  // AdGuard + uBlock Origin + Peter Lowe).
   CheckResult CheckNetwork(const GURL& request_url,
                            const GURL& page_url,
                            std::string_view resource_type,
                            std::string_view method);
 
-  // Returns domain-specific cosmetic CSS rules for |page_url|, or empty string.
+  // Returns comma-separated CSP directives (`$csp=` rules) to inject on
+  // document/sub_frame responses, or empty string.
+  std::string GetCspDirectives(const GURL& request_url,
+                               const GURL& page_url,
+                               std::string_view resource_type,
+                               std::string_view method);
+
+  // Returns domain-specific cosmetic CSS + MAIN-world document_start scriptlets
+  // for |page_url|.
+  CosmeticResources GetCosmeticResources(const GURL& page_url);
+
+  // Legacy helper: returns only domain-specific cosmetic CSS rules.
   std::string GetCosmeticCSS(const GURL& page_url);
 
   // Global enable / disable.
@@ -57,6 +80,9 @@ class CleanAdblockManager {
   }
   uint64_t rule_count() const {
     return rule_count_.load(std::memory_order_relaxed);
+  }
+  uint64_t resource_count() const {
+    return resource_count_.load(std::memory_order_relaxed);
   }
 
  private:
@@ -76,6 +102,7 @@ class CleanAdblockManager {
   std::unique_ptr<CleanAdblockEngine, EngineDeleter> engine_;
   std::atomic<uint64_t> total_blocked_{0};
   std::atomic<uint64_t> rule_count_{0};
+  std::atomic<uint64_t> resource_count_{0};
 
   mutable base::Lock lock_;
   bool global_enabled_ = true;

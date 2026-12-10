@@ -4,6 +4,7 @@
 import("//build/apple/tweak_info_plist.gni")
 import("//build/config/mac/rules.gni")
 import("//content/public/app/mac_helpers.gni")
+import("//mojo/public/tools/bindings/mojom.gni")
 import("//third_party/icu/config.gni")
 import("//tools/grit/repack.gni")
 import("//tools/v8_context_snapshot/v8_context_snapshot.gni")
@@ -22,6 +23,10 @@ config("traceshield_warnings") {
   if (is_clang && is_mac) {
     cflags_objcc = [ "-Wno-nonnull" ]
   }
+}
+
+mojom("traceshield_mojom") {
+  sources = [ "common/clean_adblock.mojom" ]
 }
 
 static_library("traceshield_lib") {
@@ -65,6 +70,8 @@ static_library("traceshield_lib") {
     "common/clean_content_client.cc",
     "common/clean_content_client.h",
     "prebuilt/clean_adblock.h",
+    "renderer/clean_content_renderer_client.cc",
+    "renderer/clean_content_renderer_client.h",
   ]
 
   defines = [
@@ -90,6 +97,7 @@ static_library("traceshield_lib") {
   ]
 
   deps = [
+    ":traceshield_mojom",
     "//base",
     "//base:i18n",
     "//components/client_hints/browser:in_memory",
@@ -107,6 +115,7 @@ static_library("traceshield_lib") {
     "//services/network/public/cpp",
     "//services/network/public/mojom",
     "//skia",
+    "//third_party/blink/public:blink_headers",
     "//third_party/blink/public/common",
     "//third_party/blink/public/mojom:mojom_platform",
     "//ui/base",
@@ -160,6 +169,7 @@ bundle_data("traceshield_framework_resources") {
     "//ui/gl/resources/angle-metal/gpu_shader_cache.bin",
     "prebuilt/filters.dat",
     "prebuilt/filters.dat.meta",
+    "prebuilt/resources.json",
   ]
   public_deps = [ ":pak" ]
 

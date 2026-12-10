@@ -178,6 +178,8 @@ NSMenu* BuildWindowMenu() {
 
   [menu addItem:CreateMenuItem(@"Pin / Unpin Tab",
                                @selector(togglePinActiveTab:), @"")];
+  [menu addItem:CreateMenuItem(@"Move Tab to New Window",
+                               @selector(moveActiveTabToNewWindow:), @"")];
 
   [menu addItem:[NSMenuItem separatorItem]];
   [menu addItem:CreateMenuItem(@"Minimize", @selector(performMiniaturize:),

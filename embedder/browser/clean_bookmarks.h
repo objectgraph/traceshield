@@ -14,6 +14,13 @@ struct BookmarkItem {
   GURL url;
 };
 
+struct BookmarkMatch {
+  BookmarkItem item;
+  // Optional inline completion string when the query is a strict prefix of the
+  // bookmark's host or URL (empty when matched only by title or substring).
+  std::string inline_text;
+};
+
 // Local-only bookmark store persisted to
 // ~/Library/Application Support/TraceShield/bookmarks.json (zero cloud sync).
 class CleanBookmarksStore {
@@ -26,6 +33,8 @@ class CleanBookmarksStore {
   ~CleanBookmarksStore();
 
   const std::vector<BookmarkItem>& items();
+  std::vector<BookmarkMatch> Search(const std::string& raw_query,
+                                    size_t max_results = 6);
   bool IsBookmarked(const GURL& url);
 
   // Returns true if the URL is now bookmarked, false if it was removed.

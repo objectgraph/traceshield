@@ -6,9 +6,12 @@
 #import <Cocoa/Cocoa.h>
 
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
+#include <vector>
 
 #import "base/apple/foundation_util.h"
 #include "base/check_op.h"
@@ -18,6 +21,7 @@
 #include "content/public/browser/context_menu_params.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/render_frame_host.h"
+#include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/web_contents.h"
 #include "skia/ext/skia_utils_mac.h"
 #include "third_party/blink/public/common/context_menu_data/edit_flags.h"
@@ -250,6 +254,8 @@
 - (instancetype)initWithWindow:(clean_engine::CleanWindow*)owner
                       nsWindow:(NSWindow*)window;
 - (clean_engine::CleanWindow*)owner;
+- (void)hideAutocomplete;
+- (void)autocompleteRowClicked:(id)sender;
 - (void)toggleShieldPopover:(id)sender;
 - (void)toggleBookmarkClicked:(id)sender;
 - (void)bookmarkItemClicked:(id)sender;
@@ -260,6 +266,8 @@
 - (void)closeTabClicked:(id)sender;
 - (void)togglePinTabClicked:(id)sender;
 - (void)duplicateTabClicked:(id)sender;
+- (void)moveTabToNewWindowClicked:(id)sender;
+- (void)moveTabToOtherWindowClicked:(id)sender;
 - (void)addTabClicked:(id)sender;
 @end
 
@@ -267,11 +275,237 @@ namespace clean_engine {
 void RebuildMacTabStrip(CleanWindow* win);
 void RebuildMacBookmarksBar(CleanWindow* win);
 void LayoutMacChrome(CleanWindow* win);
+CleanWindow* FindDropTargetWindow(CleanWindow* source, NSPoint screen_pt);
+void PositionMacWindowAtDropPoint(CleanWindow* win, NSPoint screen_pt);
+std::optional<size_t> TabIndexAtBarX(CleanWindow* win,
+                                     CGFloat bar_x,
+                                     bool pinned_only);
 }  // namespace clean_engine
+
+@interface CleanTabDragButton : NSButton
+- (instancetype)initWithFrame:(NSRect)frame
+                     delegate:(CleanWindowDelegate*)delegate
+                     tabIndex:(size_t)tabIndex
+                     isPinned:(BOOL)isPinned
+                     tabTitle:(NSString*)tabTitle
+                      favicon:(NSImage*)favicon;
+@end
+
+@implementation CleanTabDragButton {
+  __weak CleanWindowDelegate* _windowDelegate;
+  size_t _tabIndex;
+  BOOL _isPinned;
+  NSString* __strong _tabTitle;
+  NSImage* __strong _favicon;
+}
+
+- (instancetype)initWithFrame:(NSRect)frame
+                     delegate:(CleanWindowDelegate*)delegate
+                     tabIndex:(size_t)tabIndex
+                     isPinned:(BOOL)isPinned
+                     tabTitle:(NSString*)tabTitle
+                      favicon:(NSImage*)favicon {
+  if ((self = [super initWithFrame:frame])) {
+    _windowDelegate = delegate;
+    _tabIndex = tabIndex;
+    _isPinned = isPinned;
+    _tabTitle = [tabTitle copy];
+    _favicon = favicon;
+  }
+  return self;
+}
+
+- (void)mouseDown:(NSEvent*)downEvent {
+  CleanWindowDelegate* delegate = _windowDelegate;
+  if (!delegate || !delegate.owner) {
+    [super mouseDown:downEvent];
+    return;
+  }
+
+  NSWindow* sourceWindow = delegate.window;
+  const NSPoint startScreen = [NSEvent mouseLocation];
+  size_t currentIdx = _tabIndex;
+  BOOL isPinned = _isPinned;
+  NSString* tabTitle = _tabTitle ?: @"Tab";
+  NSImage* favicon = _favicon;
+
+  BOOL dragged = NO;
+  BOOL tornOff = NO;
+  NSPanel* dragPreview = nil;
+  NSTextField* badgeLabel = nil;
+
+  auto ensurePreview = [&](NSPoint screenPt) {
+    if (dragPreview) {
+      return;
+    }
+    constexpr CGFloat kW = 248;
+    constexpr CGFloat kH = 34;
+    NSRect frame = NSMakeRect(screenPt.x - kW / 2.0, screenPt.y - kH / 2.0, kW, kH);
+    dragPreview = [[NSPanel alloc]
+        initWithContentRect:frame
+                  styleMask:NSWindowStyleMaskBorderless
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    dragPreview.level = NSFloatingWindowLevel;
+    dragPreview.opaque = NO;
+    dragPreview.backgroundColor = NSColor.clearColor;
+    dragPreview.hasShadow = YES;
+    dragPreview.ignoresMouseEvents = YES;
+
+    NSVisualEffectView* vfx =
+        [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, kW, kH)];
+    vfx.material = NSVisualEffectMaterialPopover;
+    vfx.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    vfx.state = NSVisualEffectStateActive;
+    vfx.wantsLayer = YES;
+    vfx.layer.cornerRadius = 8;
+    vfx.layer.borderWidth = 1;
+    vfx.layer.borderColor =
+        [NSColor.controlAccentColor colorWithAlphaComponent:0.6].CGColor;
+
+    NSImageView* iv =
+        [[NSImageView alloc] initWithFrame:NSMakeRect(8, (kH - 16) / 2.0, 16, 16)];
+    iv.image = favicon;
+    iv.imageScaling = NSImageScaleProportionallyDown;
+    [vfx addSubview:iv];
+
+    NSTextField* lbl = [NSTextField labelWithString:tabTitle];
+    lbl.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
+    lbl.lineBreakMode = NSLineBreakByTruncatingTail;
+    lbl.frame = NSMakeRect(28, (kH - 16) / 2.0, 134, 16);
+    [vfx addSubview:lbl];
+
+    badgeLabel = [NSTextField labelWithString:@"New Window"];
+    badgeLabel.font = [NSFont systemFontOfSize:10 weight:NSFontWeightSemibold];
+    badgeLabel.alignment = NSTextAlignmentRight;
+    badgeLabel.textColor = [NSColor controlAccentColor];
+    badgeLabel.frame = NSMakeRect(kW - 84, (kH - 14) / 2.0, 76, 14);
+    [vfx addSubview:badgeLabel];
+
+    dragPreview.contentView = vfx;
+    [dragPreview orderFront:nil];
+  };
+
+  while (true) {
+    NSEvent* ev = [NSApp
+        nextEventMatchingMask:(NSEventMaskLeftMouseDragged |
+                               NSEventMaskLeftMouseUp | NSEventMaskKeyDown)
+                    untilDate:[NSDate distantFuture]
+                       inMode:NSEventTrackingRunLoopMode
+                      dequeue:YES];
+    if (!ev) {
+      break;
+    }
+    if (ev.type == NSEventTypeKeyDown) {
+      if (ev.keyCode == 53) {  // Escape cancels tear-off drag
+        dragged = YES;
+        tornOff = NO;
+        break;
+      }
+      continue;
+    }
+
+    const NSPoint curScreen = [NSEvent mouseLocation];
+    const CGFloat dx = curScreen.x - startScreen.x;
+    const CGFloat dy = curScreen.y - startScreen.y;
+
+    if (ev.type == NSEventTypeLeftMouseDragged) {
+      if (!dragged && hypot(dx, dy) >= 6.0) {
+        dragged = YES;
+        if (clean_engine::CleanWindow* owner = delegate.owner) {
+          owner->SelectTab(currentIdx);
+        }
+      }
+      if (!dragged) {
+        continue;
+      }
+
+      clean_engine::CleanWindow* owner = delegate.owner;
+      if (!owner) {
+        break;
+      }
+
+      // Vertical drag beyond 34pt from start tears the tab off the strip.
+      const BOOL wantsTearOff = (fabs(dy) > 34.0);
+      clean_engine::CleanWindow* hoverTarget =
+          clean_engine::FindDropTargetWindow(owner, curScreen);
+
+      if (wantsTearOff || hoverTarget != nullptr) {
+        tornOff = YES;
+        ensurePreview(curScreen);
+        NSRect pf = dragPreview.frame;
+        pf.origin.x = curScreen.x - pf.size.width / 2.0;
+        pf.origin.y = curScreen.y - pf.size.height / 2.0;
+        [dragPreview setFrame:pf display:NO];
+        if (hoverTarget) {
+          badgeLabel.stringValue = @"Move Here";
+        } else if (owner->tab_count() > 1) {
+          badgeLabel.stringValue = @"New Window";
+        } else {
+          badgeLabel.stringValue = @"";
+        }
+      } else {
+        tornOff = NO;
+        if (dragPreview) {
+          [dragPreview orderOut:nil];
+          dragPreview = nil;
+          badgeLabel = nil;
+        }
+        // Horizontal drag inside the tab bar reorders tabs live.
+        NSPoint winPt = [sourceWindow convertPointFromScreen:curScreen];
+        if (auto targetIdx = clean_engine::TabIndexAtBarX(
+                owner, winPt.x, isPinned == YES)) {
+          if (*targetIdx != currentIdx) {
+            owner->ReorderTab(currentIdx, *targetIdx);
+            currentIdx = *targetIdx;
+          }
+        }
+      }
+    } else if (ev.type == NSEventTypeLeftMouseUp) {
+      if (dragPreview) {
+        [dragPreview orderOut:nil];
+        dragPreview = nil;
+        badgeLabel = nil;
+      }
+      clean_engine::CleanWindow* owner = delegate.owner;
+      if (!owner) {
+        break;
+      }
+      if (!dragged) {
+        owner->SelectTab(currentIdx);
+      } else if (tornOff) {
+        clean_engine::CleanWindow* target =
+            clean_engine::FindDropTargetWindow(owner, curScreen);
+        if (target) {
+          owner->MoveTabToWindow(currentIdx, target);
+        } else if (owner->tab_count() > 1) {
+          if (clean_engine::CleanWindow* newWin =
+                  owner->MoveTabToNewWindow(currentIdx)) {
+            clean_engine::PositionMacWindowAtDropPoint(newWin, curScreen);
+          }
+        }
+      }
+      break;
+    }
+  }
+
+  if (dragPreview) {
+    [dragPreview orderOut:nil];
+  }
+}
+
+@end
 
 @implementation CleanWindowDelegate {
   raw_ptr<clean_engine::CleanWindow> _owner;
   NSWindow* __strong _window;
+  NSPanel* __strong _autocompletePanel;
+  std::vector<clean_engine::BookmarkMatch> _autocompleteMatches;
+  int _autocompleteSelected;
+  BOOL _suppressInlineOnce;
+  BOOL _applyingAutocomplete;
+  GURL _inlineCompletedURL;
+  GURL _selectedMatchURL;
 }
 
 @synthesize window = _window;
@@ -283,6 +517,7 @@ void LayoutMacChrome(CleanWindow* win);
   if ((self = [super init])) {
     _owner = owner;
     _window = window;
+    _autocompleteSelected = -1;
     window.delegate = self;
   }
   return self;
@@ -292,8 +527,135 @@ void LayoutMacChrome(CleanWindow* win);
   return _owner.get();
 }
 
+- (void)hideAutocomplete {
+  _autocompleteMatches.clear();
+  _autocompleteSelected = -1;
+  _inlineCompletedURL = GURL();
+  _selectedMatchURL = GURL();
+  if (_autocompletePanel) {
+    if (_window) {
+      [_window removeChildWindow:_autocompletePanel];
+    }
+    [_autocompletePanel orderOut:nil];
+    _autocompletePanel = nil;
+  }
+}
+
+- (void)showAutocompleteForField:(NSTextField*)urlField {
+  if (!_window || !urlField || _autocompleteMatches.empty()) {
+    [self hideAutocomplete];
+    return;
+  }
+
+  constexpr CGFloat kRowH = 38.0;
+  constexpr CGFloat kPadV = 6.0;
+  NSRect fieldInWin = [urlField convertRect:urlField.bounds toView:nil];
+  NSRect fieldScreen = [_window convertRectToScreen:fieldInWin];
+  const CGFloat panelW = std::max<CGFloat>(280.0, fieldScreen.size.width);
+  const CGFloat panelH =
+      static_cast<CGFloat>(_autocompleteMatches.size()) * kRowH + kPadV * 2.0;
+  const NSRect panelFrame = NSMakeRect(
+      fieldScreen.origin.x, fieldScreen.origin.y - panelH - 4.0, panelW, panelH);
+
+  if (!_autocompletePanel) {
+    _autocompletePanel = [[NSPanel alloc]
+        initWithContentRect:panelFrame
+                  styleMask:(NSWindowStyleMaskBorderless |
+                             NSWindowStyleMaskNonactivatingPanel)
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    _autocompletePanel.opaque = NO;
+    _autocompletePanel.backgroundColor = NSColor.clearColor;
+    _autocompletePanel.hasShadow = YES;
+    _autocompletePanel.hidesOnDeactivate = YES;
+    [_window addChildWindow:_autocompletePanel ordered:NSWindowAbove];
+  } else {
+    [_autocompletePanel setFrame:panelFrame display:NO];
+  }
+
+  NSVisualEffectView* vfx =
+      [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, panelW, panelH)];
+  vfx.material = NSVisualEffectMaterialPopover;
+  vfx.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+  vfx.state = NSVisualEffectStateActive;
+  vfx.wantsLayer = YES;
+  vfx.layer.cornerRadius = 8.0;
+  vfx.layer.borderWidth = 1.0;
+  vfx.layer.borderColor =
+      [NSColor.separatorColor colorWithAlphaComponent:0.5].CGColor;
+
+  for (size_t i = 0; i < _autocompleteMatches.size(); ++i) {
+    const auto& match = _autocompleteMatches[i];
+    const CGFloat rowY =
+        panelH - kPadV - static_cast<CGFloat>(i + 1) * kRowH;
+    NSView* row =
+        [[NSView alloc] initWithFrame:NSMakeRect(4, rowY, panelW - 8, kRowH)];
+    row.wantsLayer = YES;
+    row.layer.cornerRadius = 6.0;
+    if (static_cast<int>(i) == _autocompleteSelected) {
+      row.layer.backgroundColor =
+          [NSColor.controlAccentColor colorWithAlphaComponent:0.22].CGColor;
+    }
+
+    NSImageView* icon = [[NSImageView alloc]
+        initWithFrame:NSMakeRect(10, (kRowH - 14) / 2.0, 14, 14)];
+    NSImage* star = [NSImage imageWithSystemSymbolName:@"bookmark.fill"
+                              accessibilityDescription:@"Bookmark"];
+    icon.image = star;
+    icon.contentTintColor = [NSColor controlAccentColor];
+    icon.imageScaling = NSImageScaleProportionallyDown;
+    [row addSubview:icon];
+
+    NSTextField* titleLbl = [NSTextField
+        labelWithString:base::SysUTF16ToNSString(match.item.title)];
+    titleLbl.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+    titleLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+    titleLbl.frame = NSMakeRect(30, 19, panelW - 46, 15);
+    [row addSubview:titleLbl];
+
+    NSTextField* urlLbl = [NSTextField
+        labelWithString:base::SysUTF8ToNSString(match.item.url.spec())];
+    urlLbl.font = [NSFont systemFontOfSize:10.5];
+    urlLbl.textColor = [NSColor secondaryLabelColor];
+    urlLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+    urlLbl.frame = NSMakeRect(30, 4, panelW - 46, 14);
+    [row addSubview:urlLbl];
+
+    NSButton* hit = [[NSButton alloc]
+        initWithFrame:NSMakeRect(0, 0, panelW - 8, kRowH)];
+    hit.bordered = NO;
+    hit.transparent = YES;
+    hit.tag = static_cast<NSInteger>(i);
+    hit.target = self;
+    hit.action = @selector(autocompleteRowClicked:);
+    [row addSubview:hit];
+
+    [vfx addSubview:row];
+  }
+
+  _autocompletePanel.contentView = vfx;
+  [_autocompletePanel orderFront:nil];
+}
+
+- (void)autocompleteRowClicked:(id)sender {
+  NSInteger idx = [sender tag];
+  if (idx < 0 || static_cast<size_t>(idx) >= _autocompleteMatches.size() ||
+      !_owner) {
+    [self hideAutocomplete];
+    return;
+  }
+  GURL target = _autocompleteMatches[static_cast<size_t>(idx)].item.url;
+  [self hideAutocomplete];
+  _owner->LoadURL(target);
+}
+
+- (void)windowDidResignKey:(NSNotification*)notification {
+  [self hideAutocomplete];
+}
+
 - (BOOL)windowShouldClose:(id)sender {
   CHECK_EQ(base::apple::ObjCCastStrict<NSWindow>(sender), _window);
+  [self hideAutocomplete];
   if (_shieldPopover.shown) {
     [_shieldPopover close];
   }
@@ -306,6 +668,7 @@ void LayoutMacChrome(CleanWindow* win);
 }
 
 - (void)windowDidResize:(NSNotification*)notification {
+  [self hideAutocomplete];
   if (_owner) {
     clean_engine::LayoutMacChrome(_owner.get());
     clean_engine::RebuildMacTabStrip(_owner.get());
@@ -337,17 +700,159 @@ void LayoutMacChrome(CleanWindow* win);
   _owner->ActionPerformed(static_cast<int>([sender tag]));
 }
 
+- (void)controlTextDidChange:(NSNotification*)notification {
+  if (_applyingAutocomplete) {
+    return;
+  }
+  NSTextField* urlField = base::apple::ObjCCast<NSTextField>(notification.object);
+  if (!urlField) {
+    return;
+  }
+  NSText* editor = [urlField currentEditor];
+  if (!editor) {
+    [self hideAutocomplete];
+    return;
+  }
+
+  const BOOL suppressInline = _suppressInlineOnce;
+  _suppressInlineOnce = NO;
+  _inlineCompletedURL = GURL();
+  _selectedMatchURL = GURL();
+
+  std::string typed = base::SysNSStringToUTF8(editor.string);
+  _autocompleteMatches =
+      clean_engine::CleanBookmarksStore::Get()->Search(typed, 6);
+  if (_autocompleteMatches.empty()) {
+    [self hideAutocomplete];
+    return;
+  }
+
+  _autocompleteSelected = 0;
+
+  // Apply inline prefix completion only when typing forward with caret at end.
+  const NSRange sel = editor.selectedRange;
+  const BOOL caretAtEnd =
+      (sel.length == 0 && sel.location == editor.string.length);
+  const auto& top = _autocompleteMatches[0];
+  if (!suppressInline && caretAtEnd && !top.inline_text.empty() &&
+      top.inline_text.size() > typed.size()) {
+    NSString* fullNS = base::SysUTF8ToNSString(top.inline_text);
+    NSUInteger typedLen = editor.string.length;
+    if (fullNS.length > typedLen) {
+      NSString* suffix = [fullNS substringFromIndex:typedLen];
+      NSString* combined = [editor.string stringByAppendingString:suffix];
+      _applyingAutocomplete = YES;
+      editor.string = combined;
+      [editor setSelectedRange:NSMakeRange(typedLen,
+                                           combined.length - typedLen)];
+      _applyingAutocomplete = NO;
+      _inlineCompletedURL = top.item.url;
+    }
+  }
+
+  [self showAutocompleteForField:urlField];
+}
+
+- (void)controlTextDidEndEditing:(NSNotification*)notification {
+  [self hideAutocomplete];
+}
+
 - (BOOL)control:(NSControl*)control
                textView:(NSTextView*)textView
     doCommandBySelector:(SEL)commandSelector {
-  if (commandSelector == @selector(insertNewline:)) {
-    std::string value = base::SysNSStringToUTF8(textView.string);
-    if (_owner) {
-      _owner->URLEntered(value);
+  if (commandSelector == @selector(deleteBackward:) ||
+      commandSelector == @selector(deleteForward:) ||
+      commandSelector == @selector(deleteWordBackward:) ||
+      commandSelector == @selector(deleteWordForward:)) {
+    _suppressInlineOnce = YES;
+    _inlineCompletedURL = GURL();
+    _selectedMatchURL = GURL();
+    return NO;
+  }
+
+  if (commandSelector == @selector(moveDown:) && !_autocompleteMatches.empty()) {
+    int count = static_cast<int>(_autocompleteMatches.size());
+    _autocompleteSelected = (_autocompleteSelected + 1) % count;
+    const GURL& url =
+        _autocompleteMatches[static_cast<size_t>(_autocompleteSelected)]
+            .item.url;
+    _selectedMatchURL = url;
+    _inlineCompletedURL = GURL();
+    _applyingAutocomplete = YES;
+    textView.string = base::SysUTF8ToNSString(url.spec());
+    [textView setSelectedRange:NSMakeRange(textView.string.length, 0)];
+    _applyingAutocomplete = NO;
+    if (NSTextField* f = base::apple::ObjCCast<NSTextField>(control)) {
+      [self showAutocompleteForField:f];
     }
     return YES;
   }
+
+  if (commandSelector == @selector(moveUp:) && !_autocompleteMatches.empty()) {
+    int count = static_cast<int>(_autocompleteMatches.size());
+    _autocompleteSelected =
+        (_autocompleteSelected <= 0) ? (count - 1) : (_autocompleteSelected - 1);
+    const GURL& url =
+        _autocompleteMatches[static_cast<size_t>(_autocompleteSelected)]
+            .item.url;
+    _selectedMatchURL = url;
+    _inlineCompletedURL = GURL();
+    _applyingAutocomplete = YES;
+    textView.string = base::SysUTF8ToNSString(url.spec());
+    [textView setSelectedRange:NSMakeRange(textView.string.length, 0)];
+    _applyingAutocomplete = NO;
+    if (NSTextField* f = base::apple::ObjCCast<NSTextField>(control)) {
+      [self showAutocompleteForField:f];
+    }
+    return YES;
+  }
+
+  if (commandSelector == @selector(insertTab:) && !_autocompleteMatches.empty()) {
+    size_t idx =
+        (_autocompleteSelected >= 0 &&
+         static_cast<size_t>(_autocompleteSelected) < _autocompleteMatches.size())
+            ? static_cast<size_t>(_autocompleteSelected)
+            : 0;
+    const GURL& url = _autocompleteMatches[idx].item.url;
+    _selectedMatchURL = url;
+    _inlineCompletedURL = GURL();
+    _applyingAutocomplete = YES;
+    textView.string = base::SysUTF8ToNSString(url.spec());
+    [textView setSelectedRange:NSMakeRange(textView.string.length, 0)];
+    _applyingAutocomplete = NO;
+    [self hideAutocomplete];
+    return YES;
+  }
+
+  if (commandSelector == @selector(insertNewline:)) {
+    GURL chosen = _selectedMatchURL.is_valid() ? _selectedMatchURL
+                                               : _inlineCompletedURL;
+    std::string value = base::SysNSStringToUTF8(textView.string);
+    [self hideAutocomplete];
+    if (_owner) {
+      if (chosen.is_valid()) {
+        _owner->LoadURL(chosen);
+      } else {
+        _owner->URLEntered(value);
+      }
+    }
+    return YES;
+  }
+
   if (commandSelector == @selector(cancelOperation:)) {
+    if (_autocompletePanel) {
+      if (_inlineCompletedURL.is_valid()) {
+        NSRange sel = textView.selectedRange;
+        if (sel.length > 0 && NSMaxRange(sel) == textView.string.length) {
+          _applyingAutocomplete = YES;
+          textView.string = [textView.string substringToIndex:sel.location];
+          [textView setSelectedRange:NSMakeRange(textView.string.length, 0)];
+          _applyingAutocomplete = NO;
+        }
+      }
+      [self hideAutocomplete];
+      return YES;
+    }
     if (_owner && _owner->web_contents()) {
       const GURL& current = _owner->web_contents()->GetVisibleURL();
       std::string spec =
@@ -394,6 +899,29 @@ void LayoutMacChrome(CleanWindow* win);
   NSInteger idx = [sender tag];
   if (idx >= 0 && _owner) {
     _owner->DuplicateTab(static_cast<size_t>(idx));
+  }
+}
+
+- (void)moveTabToNewWindowClicked:(id)sender {
+  NSInteger idx = [sender tag];
+  if (idx >= 0 && _owner) {
+    _owner->MoveTabToNewWindow(static_cast<size_t>(idx));
+  }
+}
+
+- (void)moveTabToOtherWindowClicked:(id)sender {
+  if (!_owner) {
+    return;
+  }
+  NSMenuItem* item = base::apple::ObjCCast<NSMenuItem>(sender);
+  if (!item || !item.representedObject) {
+    return;
+  }
+  NSInteger idx = item.tag;
+  CleanWindowDelegate* targetDelegate =
+      base::apple::ObjCCast<CleanWindowDelegate>(item.representedObject);
+  if (idx >= 0 && targetDelegate && targetDelegate.owner) {
+    _owner->MoveTabToWindow(static_cast<size_t>(idx), targetDelegate.owner);
   }
 }
 
@@ -710,8 +1238,12 @@ NSImage* FaviconImageForTab(const TabInfo& info, CGFloat size) {
   return fallback;
 }
 
-NSMenu* MakeTabContextMenu(size_t idx, bool is_pinned, id target) {
+NSMenu* MakeTabContextMenu(CleanWindow* win,
+                           size_t idx,
+                           bool is_pinned,
+                           id target) {
   NSMenu* menu = [[NSMenu alloc] initWithTitle:@""];
+  menu.autoenablesItems = NO;
 
   NSMenuItem* pin_item = [[NSMenuItem alloc]
       initWithTitle:is_pinned ? @"Unpin Tab" : @"Pin Tab"
@@ -729,6 +1261,61 @@ NSMenu* MakeTabContextMenu(size_t idx, bool is_pinned, id target) {
   dup_item.tag = static_cast<NSInteger>(idx);
   [menu addItem:dup_item];
 
+  NSMenuItem* move_new_item = [[NSMenuItem alloc]
+      initWithTitle:@"Move Tab to New Window"
+             action:@selector(moveTabToNewWindowClicked:)
+      keyEquivalent:@""];
+  move_new_item.target = target;
+  move_new_item.tag = static_cast<NSInteger>(idx);
+  move_new_item.enabled = (win && win->tab_count() > 1);
+  [menu addItem:move_new_item];
+
+  // If other windows of the same profile (normal/Incognito) are open, offer
+  // moving this tab directly into them.
+  if (win && g_window_map) {
+    std::vector<CleanWindow*> others;
+    for (CleanWindow* candidate : CleanWindow::windows()) {
+      if (candidate != win && candidate->is_incognito() == win->is_incognito() &&
+          g_window_map->contains(candidate)) {
+        others.push_back(candidate);
+      }
+    }
+    if (others.size() == 1) {
+      CleanWindow* other = others[0];
+      NSMenuItem* move_other = [[NSMenuItem alloc]
+          initWithTitle:@"Move Tab to Other Window"
+                 action:@selector(moveTabToOtherWindowClicked:)
+          keyEquivalent:@""];
+      move_other.target = target;
+      move_other.tag = static_cast<NSInteger>(idx);
+      move_other.representedObject = (*g_window_map)[other].delegate;
+      [menu addItem:move_other];
+    } else if (others.size() > 1) {
+      NSMenuItem* sub_parent = [[NSMenuItem alloc]
+          initWithTitle:@"Move Tab to Window"
+                 action:nil
+          keyEquivalent:@""];
+      NSMenu* sub = [[NSMenu alloc] initWithTitle:@""];
+      for (size_t w = 0; w < others.size(); ++w) {
+        CleanWindow* other = others[w];
+        NSString* title = (*g_window_map)[other].delegate.window.title;
+        if (!title || title.length == 0) {
+          title = [NSString stringWithFormat:@"Window %zu", w + 1];
+        }
+        NSMenuItem* entry = [[NSMenuItem alloc]
+            initWithTitle:title
+                   action:@selector(moveTabToOtherWindowClicked:)
+            keyEquivalent:@""];
+        entry.target = target;
+        entry.tag = static_cast<NSInteger>(idx);
+        entry.representedObject = (*g_window_map)[other].delegate;
+        [sub addItem:entry];
+      }
+      sub_parent.submenu = sub;
+      [menu addItem:sub_parent];
+    }
+  }
+
   [menu addItem:[NSMenuItem separatorItem]];
 
   NSMenuItem* close_item = [[NSMenuItem alloc]
@@ -743,6 +1330,131 @@ NSMenu* MakeTabContextMenu(size_t idx, bool is_pinned, id target) {
 }
 
 }  // namespace
+
+CleanWindow* FindDropTargetWindow(CleanWindow* source, NSPoint screen_pt) {
+  if (!source || !g_window_map) {
+    return nullptr;
+  }
+  for (NSWindow* ns_win in [NSApp orderedWindows]) {
+    if (!ns_win.visible || ns_win.miniaturized) {
+      continue;
+    }
+    if (![ns_win.delegate isKindOfClass:[CleanWindowDelegate class]]) {
+      continue;
+    }
+    CleanWindow* candidate =
+        static_cast<CleanWindowDelegate*>(ns_win.delegate).owner;
+    if (!candidate || candidate == source ||
+        candidate->is_incognito() != source->is_incognito()) {
+      continue;
+    }
+    if (!g_window_map->contains(candidate)) {
+      continue;
+    }
+    // Check if cursor is over the top chrome / tab strip region of `ns_win`.
+    NSRect win_frame = ns_win.frame;
+    if (!NSPointInRect(screen_pt, win_frame)) {
+      continue;
+    }
+    if (screen_pt.y >= NSMaxY(win_frame) - (kChromeHeight + 36)) {
+      return candidate;
+    }
+  }
+  return nullptr;
+}
+
+void PositionMacWindowAtDropPoint(CleanWindow* win, NSPoint screen_pt) {
+  if (!win || !g_window_map || !g_window_map->contains(win)) {
+    return;
+  }
+  NSWindow* ns_win = (*g_window_map)[win].delegate.window;
+  if (!ns_win) {
+    return;
+  }
+  NSRect frame = ns_win.frame;
+  CGFloat x = screen_pt.x - 140.0;
+  CGFloat y = screen_pt.y - frame.size.height + 24.0;
+
+  NSScreen* target_screen = ns_win.screen ?: NSScreen.mainScreen;
+  for (NSScreen* s in [NSScreen screens]) {
+    if (NSPointInRect(screen_pt, s.frame)) {
+      target_screen = s;
+      break;
+    }
+  }
+  if (target_screen) {
+    NSRect vis = target_screen.visibleFrame;
+    x = std::clamp<CGFloat>(x, NSMinX(vis),
+                            std::max<CGFloat>(NSMinX(vis),
+                                              NSMaxX(vis) - frame.size.width));
+    y = std::clamp<CGFloat>(y, NSMinY(vis),
+                            std::max<CGFloat>(NSMinY(vis),
+                                              NSMaxY(vis) - frame.size.height));
+  }
+  [ns_win setFrameOrigin:NSMakePoint(x, y)];
+}
+
+std::optional<size_t> TabIndexAtBarX(CleanWindow* win,
+                                     CGFloat bar_x,
+                                     bool pinned_only) {
+  if (!win || !g_window_map || !g_window_map->contains(win)) {
+    return std::nullopt;
+  }
+  NSView* tab_bar = (*g_window_map)[win].tab_bar_view;
+  if (!tab_bar) {
+    return std::nullopt;
+  }
+  const auto tabs = win->GetTabInfos();
+  const CGFloat bar_w = NSWidth(tab_bar.bounds);
+  const CGFloat add_btn_w = 26;
+  const CGFloat gap = 4;
+  constexpr CGFloat kPinnedTabWidth = 34;
+  constexpr CGFloat kSeparatorWidth = 9;
+
+  size_t pinned_count = 0;
+  for (const TabInfo& t : tabs) {
+    if (t.is_pinned) {
+      ++pinned_count;
+    }
+  }
+  const size_t regular_count = tabs.size() - pinned_count;
+  CGFloat pinned_total_w =
+      pinned_count > 0
+          ? static_cast<CGFloat>(pinned_count) * (kPinnedTabWidth + gap)
+          : 0;
+  if (pinned_count > 0 && regular_count > 0) {
+    pinned_total_w += kSeparatorWidth;
+  }
+  const CGFloat avail_regular_w = std::max<CGFloat>(
+      60, bar_w - kPadding * 2 - add_btn_w - gap - pinned_total_w);
+  const size_t reg_denom = std::max<size_t>(1, regular_count);
+  const CGFloat regular_tab_w = std::clamp<CGFloat>(
+      (avail_regular_w - gap * static_cast<CGFloat>(reg_denom - 1)) /
+          static_cast<CGFloat>(reg_denom),
+      78, 210);
+
+  CGFloat x = kPadding;
+  bool drew_separator = false;
+  std::optional<size_t> best;
+  CGFloat best_dist = 1e9;
+  for (size_t i = 0; i < tabs.size(); ++i) {
+    if (!tabs[i].is_pinned && pinned_count > 0 && !drew_separator) {
+      x += kSeparatorWidth;
+      drew_separator = true;
+    }
+    const CGFloat this_w = tabs[i].is_pinned ? kPinnedTabWidth : regular_tab_w;
+    if (tabs[i].is_pinned == pinned_only) {
+      const CGFloat mid = x + this_w / 2.0;
+      const CGFloat dist = fabs(bar_x - mid);
+      if (dist < best_dist) {
+        best_dist = dist;
+        best = i;
+      }
+    }
+    x += this_w + gap;
+  }
+  return best;
+}
 
 void RebuildMacTabStrip(CleanWindow* win) {
   if (CleanWindow::ShouldHideToolbar() || !g_window_map ||
@@ -834,14 +1546,20 @@ void RebuildMacTabStrip(CleanWindow* win) {
             : [NSString stringWithFormat:@"%@\n%@", title_ns,
                                          base::SysUTF8ToNSString(info.url_spec)];
     NSMenu* ctx_menu =
-        MakeTabContextMenu(i, info.is_pinned, state.delegate);
+        MakeTabContextMenu(win, i, info.is_pinned, state.delegate);
     pill.menu = ctx_menu;
 
     if (info.is_pinned) {
-      NSButton* pin_btn =
-          [[NSButton alloc] initWithFrame:NSMakeRect(0, 0, this_w, pill_h)];
+      NSImage* fav = FaviconImageForTab(info, 15.0);
+      CleanTabDragButton* pin_btn = [[CleanTabDragButton alloc]
+          initWithFrame:NSMakeRect(0, 0, this_w, pill_h)
+               delegate:state.delegate
+               tabIndex:i
+               isPinned:YES
+               tabTitle:title_ns
+                favicon:fav];
       pin_btn.bordered = NO;
-      pin_btn.image = FaviconImageForTab(info, 15.0);
+      pin_btn.image = fav;
       pin_btn.imagePosition = NSImageOnly;
       pin_btn.imageScaling = NSImageScaleProportionallyDown;
       if (info.favicon.drawsNothing()) {
@@ -849,14 +1567,18 @@ void RebuildMacTabStrip(CleanWindow* win) {
       }
       pin_btn.toolTip = tooltip_ns;
       pin_btn.tag = static_cast<NSInteger>(i);
-      pin_btn.target = state.delegate;
-      pin_btn.action = @selector(selectTabClicked:);
       pin_btn.menu = ctx_menu;
       [pill addSubview:pin_btn];
     } else {
       const CGFloat close_w = 18;
-      NSButton* select_btn = [[NSButton alloc]
-          initWithFrame:NSMakeRect(5, 0, this_w - close_w - 7, pill_h)];
+      NSImage* fav = FaviconImageForTab(info, 14.0);
+      CleanTabDragButton* select_btn = [[CleanTabDragButton alloc]
+          initWithFrame:NSMakeRect(5, 0, this_w - close_w - 7, pill_h)
+               delegate:state.delegate
+               tabIndex:i
+               isPinned:NO
+               tabTitle:title_ns
+                favicon:fav];
       select_btn.bordered = NO;
       select_btn.alignment = NSTextAlignmentLeft;
       select_btn.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -864,14 +1586,12 @@ void RebuildMacTabStrip(CleanWindow* win) {
           info.is_active
               ? [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold]
               : [NSFont systemFontOfSize:11 weight:NSFontWeightRegular];
-      select_btn.image = FaviconImageForTab(info, 14.0);
+      select_btn.image = fav;
       select_btn.imagePosition = NSImageLeading;
       select_btn.imageScaling = NSImageScaleProportionallyDown;
       select_btn.title = [NSString stringWithFormat:@" %@", title_ns];
       select_btn.toolTip = tooltip_ns;
       select_btn.tag = static_cast<NSInteger>(i);
-      select_btn.target = state.delegate;
-      select_btn.action = @selector(selectTabClicked:);
       select_btn.menu = ctx_menu;
       [pill addSubview:select_btn];
 
@@ -1347,14 +2067,31 @@ void CleanWindow::PlatformFocusURLBar() {
   [state.url_field selectText:nil];
 }
 
+bool CleanWindow::PlatformIsURLBarFocused() const {
+  if (ShouldHideToolbar() || !g_window_map ||
+      !g_window_map->contains(const_cast<CleanWindow*>(this))) {
+    return false;
+  }
+  MacWindowState& state = (*g_window_map)[const_cast<CleanWindow*>(this)];
+  return state.url_field && [state.url_field currentEditor] != nil;
+}
+
 void CleanWindow::PlatformFocusWebContents(content::WebContents* wc) {
   if (!g_window_map || !g_window_map->contains(this) || !wc) {
     return;
   }
   MacWindowState& state = (*g_window_map)[this];
-  NSView* web_view = wc->GetNativeView().GetNativeNSView();
-  if (web_view.window) {
-    [state.delegate.window makeFirstResponder:web_view];
+  NSWindow* window = state.delegate.window;
+  if (content::RenderWidgetHostView* rwhv = wc->GetRenderWidgetHostView()) {
+    NSView* rwhv_view = rwhv->GetNativeView().GetNativeNSView();
+    if (rwhv_view && rwhv_view.window == window) {
+      [window makeFirstResponder:rwhv_view];
+    }
+  } else {
+    NSView* web_view = wc->GetNativeView().GetNativeNSView();
+    if (web_view && web_view.window == window) {
+      [window makeFirstResponder:web_view];
+    }
   }
   wc->Focus();
 }
@@ -1364,6 +2101,7 @@ void CleanWindow::PlatformSetURL(const GURL& url) {
     return;
   }
   MacWindowState& state = (*g_window_map)[this];
+  [state.delegate hideAutocomplete];
   std::string spec =
       (!url.is_valid() || url.spec() == "about:blank") ? "" : url.spec();
   NSString* ns_url = base::SysUTF8ToNSString(spec);
@@ -1498,11 +2236,39 @@ void CleanWindow::PlatformSetTabFullscreen(bool fullscreen) {
 }
 
 void CleanWindow::PlatformActivate(content::WebContents* contents) {
-  contents->Focus();
+  if (contents) {
+    contents->Focus();
+  }
   if (g_window_map && g_window_map->contains(this)) {
     [(*g_window_map)[this].delegate.window makeKeyAndOrderFront:nil];
   }
   [NSApp activateIgnoringOtherApps:YES];
+}
+
+void CleanWindow::PlatformPositionNearWindow(CleanWindow* reference_window) {
+  if (!reference_window || !g_window_map || !g_window_map->contains(this) ||
+      !g_window_map->contains(reference_window)) {
+    return;
+  }
+  NSWindow* self_win = (*g_window_map)[this].delegate.window;
+  NSWindow* ref_win = (*g_window_map)[reference_window].delegate.window;
+  if (!self_win || !ref_win) {
+    return;
+  }
+  NSPoint origin = ref_win.frame.origin;
+  origin.x += 28.0;
+  origin.y -= 28.0;
+  if (NSScreen* screen = ref_win.screen ?: NSScreen.mainScreen) {
+    NSRect vis = screen.visibleFrame;
+    NSRect f = self_win.frame;
+    origin.x = std::clamp<CGFloat>(
+        origin.x, NSMinX(vis),
+        std::max<CGFloat>(NSMinX(vis), NSMaxX(vis) - f.size.width));
+    origin.y = std::clamp<CGFloat>(
+        origin.y, NSMinY(vis),
+        std::max<CGFloat>(NSMinY(vis), NSMaxY(vis) - f.size.height));
+  }
+  [self_win setFrameOrigin:origin];
 }
 
 bool CleanWindow::PlatformPreHandleKeyboardEvent(

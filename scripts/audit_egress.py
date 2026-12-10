@@ -82,16 +82,30 @@ TEST_PAGE_HTML = """<!doctype html>
         report.webglError = String(e);
       }
 
-      // Test ad/tracker blocking via adblock-rust (must be blocked before proxy/wire)
+      // Test ad/tracker blocking + in-memory surrogates via adblock-rust
+      // (must NEVER reach the proxy or wire; surrogates load harmlessly in-memory)
       report.adblock.googlesyndication = await loadScript(
         "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js"
       );
       report.adblock.googleAnalytics = await loadScript(
         "https://www.google-analytics.com/analytics.js"
       );
+      report.adblock.gaSurrogateActive = (typeof window.ga === "function");
       report.adblock.doubleclick = await loadScript(
         "https://ad.doubleclick.net/ddm/activity/src=12345"
       );
+      // Test HTTP 302 first-party -> tracker redirect chain blocking
+      report.adblock.redirectTracker = await loadScript("/redirect-to-tracker");
+      // Test WebSocket ad/tracker blocking
+      report.adblock.trackerWebSocket = await new Promise((resolve) => {
+        try {
+          const ws = new WebSocket("wss://pagead2.googlesyndication.com/ws");
+          ws.onopen = () => { ws.close(); resolve("opened"); };
+          ws.onerror = () => resolve("blocked");
+        } catch (e) {
+          resolve("blocked");
+        }
+      });
       report.adblock.benignLocalScript = await loadScript("/ok.js");
       report.adblock.benignLocalExecuted = (window.__CLEAN_LOCAL_OK__ === true);
 
@@ -214,6 +228,11 @@ class TestPageHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif self.path == "/redirect-to-tracker":
+            self.send_response(302)
+            self.send_header("Location", "https://ad.doubleclick.net/ddm/activity/src=99999")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
         else:
             self.send_response(404)
             self.end_headers()
@@ -397,7 +416,14 @@ def main() -> int:
         if not report.get("cameraMicDenied"):
             failures.append("Camera/microphone access was NOT denied by default")
         ab = report.get("adblock", {})
-        for key in ("googlesyndication", "googleAnalytics", "doubleclick"):
+        # googlesyndication and googleAnalytics are served via in-memory uBO surrogates
+        # (loaded cleanly with 0 external egress) or hard-blocked.
+        for key in ("googlesyndication", "googleAnalytics"):
+            if ab.get(key) not in ("blocked", "loaded"):
+                failures.append(f"Ad/tracker {key} unexpected status={ab.get(key)!r}")
+        if ab.get("googleAnalytics") == "loaded" and not ab.get("gaSurrogateActive"):
+            failures.append("googleAnalytics loaded without executing uBO ga() surrogate")
+        for key in ("doubleclick", "redirectTracker", "trackerWebSocket"):
             if ab.get(key) != "blocked":
                 failures.append(f"Ad/tracker {key} was NOT blocked (status={ab.get(key)!r})")
         if not ab.get("benignLocalExecuted"):

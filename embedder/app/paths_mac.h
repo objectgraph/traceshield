@@ -12,6 +12,7 @@ void OverrideBundleID();
 base::FilePath GetResourcesPakFilePath();
 base::FilePath GetBundledFiltersDatPath();
 base::FilePath GetBundledFiltersMetaPath();
+base::FilePath GetBundledResourcesJsonPath();
 base::FilePath GetUserDataDirectory();
 
 }  // namespace clean_engine

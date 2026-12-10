@@ -8,17 +8,21 @@
 #include "base/feature_list.h"
 #include "base/memory/weak_ptr.h"
 #include "traceshield/adblock/adblock_url_loader_factory.h"
+#include "traceshield/adblock/clean_adblock_manager.h"
 #include "traceshield/browser/clean_browser_context.h"
 #include "traceshield/browser/clean_browser_main_parts.h"
 #include "traceshield/browser/clean_webauthn_mac.h"
+#include "traceshield/browser/clean_window.h"
 #include "components/embedder_support/user_agent_utils.h"
 #include "content/public/browser/devtools_manager_delegate.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/service_worker_version_base_info.h"
 #include "content/public/browser/web_contents.h"
 #include "mojo/public/cpp/bindings/binder_map.h"
+#include "mojo/public/cpp/bindings/remote.h"
 #include "mojo/public/cpp/bindings/self_owned_receiver.h"
 #include "net/base/features.h"
+#include "net/base/net_errors.h"
 #include "net/dns/public/dns_over_https_config.h"
 #include "net/dns/public/insecure_dns_mode.h"
 #include "net/dns/public/secure_dns_mode.h"
@@ -27,6 +31,7 @@
 #include "services/network/public/cpp/url_loader_factory_builder.h"
 #include "services/network/public/mojom/network_context.mojom.h"
 #include "services/network/public/mojom/network_service.mojom.h"
+#include "services/network/public/mojom/websocket.mojom.h"
 #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
 #include "third_party/blink/public/common/web_preferences/web_preferences.h"
 #include "third_party/blink/public/mojom/badging/badging.mojom.h"
@@ -281,6 +286,51 @@ void CleanContentBrowserClient::WillCreateURLLoaderFactory(
   AdblockURLLoaderFactory::Create(
       std::move(receiver), std::move(target_factory), page_url,
       std::move(web_contents), type == URLLoaderFactoryType::kNavigation);
+}
+
+bool CleanContentBrowserClient::WillInterceptWebSocket(
+    content::RenderFrameHost* frame) {
+  return CleanAdblockManager::Get()->IsGlobalEnabled();
+}
+
+void CleanContentBrowserClient::CreateWebSocket(
+    content::RenderFrameHost* frame,
+    WebSocketFactory factory,
+    const GURL& url,
+    const net::SiteForCookies& site_for_cookies,
+    const std::optional<std::string>& user_agent,
+    mojo::PendingRemote<network::mojom::WebSocketHandshakeClient>
+        handshake_client,
+    WebSocketOptions options) {
+  GURL page_url;
+  content::WebContents* wc = nullptr;
+  if (frame) {
+    wc = content::WebContents::FromRenderFrameHost(frame);
+    if (wc) {
+      page_url = wc->GetLastCommittedURL();
+    }
+    if (!page_url.is_valid()) {
+      page_url = frame->GetMainFrame()->GetLastCommittedURL();
+    }
+  }
+
+  auto result = CleanAdblockManager::Get()->CheckNetwork(
+      url, page_url, "websocket", "get");
+  if (result.should_block) {
+    if (wc) {
+      if (CleanWindow* win = CleanWindow::FromWebContents(wc)) {
+        win->OnRequestBlocked(wc, url, "websocket");
+      }
+    }
+    mojo::Remote<network::mojom::WebSocketHandshakeClient> client(
+        std::move(handshake_client));
+    client->OnFailure("Blocked by TraceShield", net::ERR_BLOCKED_BY_CLIENT, -1);
+    return;
+  }
+
+  std::move(factory).Run(url, /*additional_headers=*/{},
+                         std::move(handshake_client),
+                         mojo::NullRemote(), std::move(options.header_client));
 }
 
 void CleanContentBrowserClient::OverrideWebPreferences(

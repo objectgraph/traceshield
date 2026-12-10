@@ -43,6 +43,7 @@ cp "$ROOT/adblock_rs/include/clean_adblock.h" \
    "$ROOT/adblock_rs/target/release/libclean_adblock.dylib" \
    "$ROOT/filters/filters.dat" \
    "$ROOT/filters/filters.dat.meta" \
+   "$ROOT/filters/resources.json" \
    "$ROOT/embedder/prebuilt/"
 
 if [ ! -L "$SRC/traceshield" ] && [ ! -e "$SRC/traceshield" ]; then

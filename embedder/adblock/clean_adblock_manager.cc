@@ -1,6 +1,7 @@
 #include "traceshield/adblock/clean_adblock_manager.h"
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "base/command_line.h"
@@ -65,7 +66,7 @@ void CleanAdblockManager::Initialize() {
   }
 
   // Prefer user-updated filters.dat in Application Support, falling back to
-  // the snapshot bundled inside CleanEngine Framework.
+  // the snapshot bundled inside TraceShield Framework.
   base::FilePath user_dat = GetUserDataDirectory().Append("filters.dat");
   base::FilePath dat_path =
       base::PathExists(user_dat) ? user_dat : GetBundledFiltersDatPath();
@@ -82,6 +83,22 @@ void CleanAdblockManager::Initialize() {
     }
   }
 
+  if (engine_) {
+    base::FilePath user_res = GetUserDataDirectory().Append("resources.json");
+    base::FilePath res_path =
+        base::PathExists(user_res) ? user_res : GetBundledResourcesJsonPath();
+    if (!res_path.empty() && base::PathExists(res_path)) {
+      std::string res_bytes;
+      if (base::ReadFileToString(res_path, &res_bytes) && !res_bytes.empty()) {
+        uint64_t loaded = clean_adblock_load_resources_json(
+            engine_.get(),
+            reinterpret_cast<const uint8_t*>(res_bytes.data()),
+            res_bytes.size());
+        resource_count_.store(loaded, std::memory_order_relaxed);
+      }
+    }
+  }
+
   if (!meta_path.empty() && base::PathExists(meta_path)) {
     std::string meta;
     uint64_t parsed = 0;
@@ -93,8 +110,9 @@ void CleanAdblockManager::Initialize() {
   }
 
   if (engine_) {
-    LOG(INFO) << "TraceShield initialized (" << rule_count()
-              << " rules from " << dat_path.value() << ")";
+    LOG(INFO) << "TraceShield initialized (" << rule_count() << " rules, "
+              << resource_count() << " scriptlet/surrogate resources from "
+              << dat_path.value() << ")";
   } else {
     LOG(WARNING) << "TraceShield could not load filters.dat";
   }
@@ -169,6 +187,9 @@ CleanAdblockManager::CheckResult CleanAdblockManager::CheckNetwork(
 
   if (res.should_block) {
     out.should_block = true;
+    if (res.redirect && res.redirect[0] != '\0') {
+      out.redirect_data_url = res.redirect;
+    }
     total_blocked_.fetch_add(1, std::memory_order_relaxed);
   } else if (res.rewritten_url) {
     GURL rewritten(res.rewritten_url);
@@ -178,33 +199,79 @@ CleanAdblockManager::CheckResult CleanAdblockManager::CheckNetwork(
   }
   clean_adblock_free_network_result(res);
 
-  if (!out.should_block && !out.rewritten_url.is_valid() &&
-      resource_type == "document" && request_url.has_query()) {
-    GURL stripped = StripTrackingParams(request_url);
-    if (stripped.is_valid() && stripped != request_url) {
-      out.rewritten_url = std::move(stripped);
+  if (!out.should_block && resource_type == "document") {
+    const GURL& candidate =
+        out.rewritten_url.is_valid() ? out.rewritten_url : request_url;
+    if (candidate.has_query()) {
+      GURL stripped = StripTrackingParams(candidate);
+      if (stripped.is_valid() && stripped != candidate) {
+        out.rewritten_url = std::move(stripped);
+      }
     }
   }
 
   return out;
 }
 
-std::string CleanAdblockManager::GetCosmeticCSS(const GURL& page_url) {
-  if (!engine_ || !page_url.is_valid() || !page_url.SchemeIsHTTPOrHTTPS()) {
+std::string CleanAdblockManager::GetCspDirectives(
+    const GURL& request_url,
+    const GURL& page_url,
+    std::string_view resource_type,
+    std::string_view method) {
+  if (!engine_ || !request_url.is_valid() ||
+      !request_url.SchemeIsHTTPOrHTTPS()) {
     return {};
   }
   if (!IsActiveForUrl(page_url)) {
     return {};
   }
 
-  std::string url_str = page_url.spec();
-  char* raw_css = clean_adblock_cosmetic_css(engine_.get(), url_str.c_str());
-  if (!raw_css) {
+  std::string url_str = request_url.spec();
+  std::string source_str =
+      page_url.is_valid() ? page_url.spec() : request_url.spec();
+  std::string type_str(resource_type);
+  std::string method_str = base::ToLowerASCII(method);
+
+  char* raw_csp = clean_adblock_get_csp_directives(
+      engine_.get(), url_str.c_str(), source_str.c_str(), type_str.c_str(),
+      method_str.c_str());
+  if (!raw_csp) {
     return {};
   }
-  std::string css(raw_css);
-  clean_adblock_free_string(raw_css);
-  return css;
+  std::string csp(raw_csp);
+  clean_adblock_free_string(raw_csp);
+  return csp;
+}
+
+CleanAdblockManager::CosmeticResources
+CleanAdblockManager::GetCosmeticResources(const GURL& page_url) {
+  CosmeticResources out;
+  if (!engine_ || !page_url.is_valid() || !page_url.SchemeIsHTTPOrHTTPS()) {
+    return out;
+  }
+  if (!IsActiveForUrl(page_url)) {
+    return out;
+  }
+
+  std::string url_str = page_url.spec();
+  CleanCosmeticResources raw =
+      clean_adblock_cosmetic_resources(engine_.get(), url_str.c_str());
+  if (raw.hide_css) {
+    out.hide_css = raw.hide_css;
+  }
+  if (raw.injected_script) {
+    out.injected_script = raw.injected_script;
+  }
+  if (raw.procedural_json) {
+    out.procedural_json = raw.procedural_json;
+  }
+  out.generichide = raw.generichide;
+  clean_adblock_free_cosmetic_resources(raw);
+  return out;
+}
+
+std::string CleanAdblockManager::GetCosmeticCSS(const GURL& page_url) {
+  return GetCosmeticResources(page_url).hide_css;
 }
 
 // static

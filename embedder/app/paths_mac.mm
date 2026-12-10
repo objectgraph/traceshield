@@ -103,6 +103,16 @@ base::FilePath GetBundledFiltersMetaPath() {
   return base::FilePath([path fileSystemRepresentation]);
 }
 
+base::FilePath GetBundledResourcesJsonPath() {
+  NSString* path =
+      [base::apple::FrameworkBundle() pathForResource:@"resources"
+                                               ofType:@"json"];
+  if (!path) {
+    return base::FilePath();
+  }
+  return base::FilePath([path fileSystemRepresentation]);
+}
+
 base::FilePath GetUserDataDirectory() {
   const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
   base::FilePath dir;

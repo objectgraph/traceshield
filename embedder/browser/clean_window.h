@@ -85,6 +85,10 @@ class CleanWindow : public content::WebContentsDelegate {
   void TogglePinActiveTab();
   bool IsActiveTabPinned() const;
   void DuplicateTab(size_t index);
+  CleanWindow* MoveTabToNewWindow(size_t index);
+  CleanWindow* MoveActiveTabToNewWindow();
+  bool MoveTabToWindow(size_t index, CleanWindow* target);
+  void ReorderTab(size_t from_index, size_t to_index);
   size_t tab_count() const { return tabs_.size(); }
   size_t active_tab_index() const { return active_tab_index_; }
   bool is_incognito() const;
@@ -204,6 +208,8 @@ class CleanWindow : public content::WebContentsDelegate {
   content::WebContents* AddTabFromWebContents(
       std::unique_ptr<content::WebContents> web_contents,
       bool select);
+  std::unique_ptr<TabEntry> DetachTabEntry(size_t index);
+  void AttachTabEntry(std::unique_ptr<TabEntry> entry, bool select);
   TabEntry* FindTab(content::WebContents* web_contents) const;
   std::optional<size_t> FindTabIndex(content::WebContents* web_contents) const;
   TabEntry* ActiveTab() const;
@@ -245,6 +251,7 @@ class CleanWindow : public content::WebContentsDelegate {
                                  bool visible);
   void PlatformUpdateTabStrip();
   void PlatformFocusURLBar();
+  bool PlatformIsURLBarFocused() const;
   void PlatformFocusWebContents(content::WebContents* web_contents);
   void PlatformSetURL(const GURL& url);
   void PlatformSetTitle(const std::u16string& title);
@@ -253,6 +260,7 @@ class CleanWindow : public content::WebContentsDelegate {
   void PlatformUpdateBookmarksUI();
   void PlatformSetTabFullscreen(bool fullscreen);
   void PlatformActivate(content::WebContents* contents);
+  void PlatformPositionNearWindow(CleanWindow* reference_window);
   bool PlatformPreHandleKeyboardEvent(
       const input::NativeWebKeyboardEvent& event);
   bool PlatformHandleKeyboardEvent(const input::NativeWebKeyboardEvent& event);

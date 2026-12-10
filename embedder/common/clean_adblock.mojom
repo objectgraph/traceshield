@@ -1,0 +1,13 @@
+module clean_engine.mojom;
+
+// Channel-associated interface pushed from the browser process during
+// ReadyToCommitNavigation (strictly ordered before CommitNavigation) so the
+// renderer injects domain cosmetic CSS, MAIN-world scriptlets, and
+// MutationObserver procedural rules at document_start before any page <script>
+// runs.
+interface CleanAdblockRenderer {
+  SetPageResources(string url,
+                   string hide_css,
+                   string injected_script,
+                   string procedural_json);
+};

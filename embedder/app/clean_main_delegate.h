@@ -12,6 +12,7 @@ namespace clean_engine {
 
 class CleanContentBrowserClient;
 class CleanContentClient;
+class CleanContentRendererClient;
 
 class CleanMainDelegate : public content::ContentMainDelegate {
  public:
@@ -29,10 +30,12 @@ class CleanMainDelegate : public content::ContentMainDelegate {
       content::MainFunctionParams main_function_params) override;
   content::ContentClient* CreateContentClient() override;
   content::ContentBrowserClient* CreateContentBrowserClient() override;
+  content::ContentRendererClient* CreateContentRendererClient() override;
 
  private:
   std::unique_ptr<CleanContentClient> content_client_;
   std::unique_ptr<CleanContentBrowserClient> browser_client_;
+  std::unique_ptr<CleanContentRendererClient> renderer_client_;
 };
 
 }  // namespace clean_engine

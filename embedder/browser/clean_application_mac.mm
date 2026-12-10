@@ -197,6 +197,12 @@
   }
 }
 
+- (IBAction)moveActiveTabToNewWindow:(id)sender {
+  if (clean_engine::CleanWindow* win = clean_engine::CleanWindow::ActiveWindow()) {
+    win->MoveActiveTabToNewWindow();
+  }
+}
+
 - (void)addNativeEventProcessorObserver:
     (content::NativeEventProcessorObserver*)observer {
   _observers.AddObserver(observer);
