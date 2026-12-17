@@ -19,26 +19,31 @@ jobs:
       - name: Check latest Chrome Stable (Mac) version
         id: check
         run: |
-          LATEST="$(python3 -c '
-          import json, urllib.request
-          url = "https://chromiumdash.appspot.com/fetch_releases?channel=Stable&platform=Mac&num=1"
-          data = json.loads(urllib.request.urlopen(url, timeout=20).read().decode())
-          print(data[0]["version"])
-          ')"
           source VERSION
-          echo "current=${CHROMIUM_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "latest=${LATEST}" >> "$GITHUB_OUTPUT"
-          if [ "$LATEST" != "$CHROMIUM_VERSION" ]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            TODAY="$(date -u +%Y-%m-%d)"
-            cat > VERSION <<EOF
-          CHROMIUM_VERSION=${LATEST}
-          BUILD_NUMBER=1
-          BUILD_DATE=${TODAY}
-          EOF
-          else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          fi
+          python3 - "$CHROMIUM_VERSION" "$GITHUB_OUTPUT" <<'PY'
+          import datetime, json, sys, urllib.request
+
+          current = sys.argv[1]
+          out_path = sys.argv[2]
+
+          def ver_tuple(v: str):
+              return tuple(int(p) for p in v.split("."))
+
+          url = "https://chromiumdash.appspot.com/fetch_releases?channel=Stable&platform=Mac&num=5"
+          data = json.loads(urllib.request.urlopen(url, timeout=20).read().decode())
+          latest = max((row["version"] for row in data), key=ver_tuple)
+          changed = ver_tuple(latest) > ver_tuple(current)
+
+          with open(out_path, "a", encoding="utf-8") as out:
+              out.write(f"current={current}\n")
+              out.write(f"latest={latest}\n")
+              out.write(f"changed={'true' if changed else 'false'}\n")
+
+          if changed:
+              today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+              with open("VERSION", "w", encoding="utf-8") as vf:
+                  vf.write(f"CHROMIUM_VERSION={latest}\nBUILD_NUMBER=1\nBUILD_DATE={today}\n")
+          PY
 
       - name: Update adblock-rust crate lockfile & verify compile
         if: steps.check.outputs.changed == 'true'
@@ -65,7 +70,8 @@ jobs:
         if: steps.check.outputs.changed == 'true'
         uses: peter-evans/create-pull-request@v7
         with:
-          branch: "chromium/${{ steps.check.outputs.latest }}"
+          branch: "chromium/stable-bump"
+          delete-branch: true
           commit-message: "Bump Chromium Stable to ${{ steps.check.outputs.latest }}"
           title: "Bump Chromium Stable to ${{ steps.check.outputs.latest }}"
           body: |

@@ -54,8 +54,17 @@ blink::mojom::PermissionStatus StatusForDescriptorAndOrigin(
     }
   }
 
-  // Keep geolocation, notifications, MIDI, sensors, clipboard read, etc.
-  // strictly denied.
+  // Report standard "default"/"prompt" status for notifications on queries
+  // (matching real desktop Chrome instead of headless-Chrome universal
+  // "denied"), while RequestPermissionsFromCurrentDocument() still resolves
+  // ASK -> DENIED silently and GetPlatformNotificationService() stays null.
+  if (*type == blink::PermissionType::NOTIFICATIONS &&
+      !base::CommandLine::ForCurrentProcess()->HasSwitch(
+          "deny-media-prompts")) {
+    return blink::mojom::PermissionStatus::ASK;
+  }
+
+  // Keep geolocation, MIDI, sensors, clipboard read, etc. strictly denied.
   return blink::mojom::PermissionStatus::DENIED;
 }
 

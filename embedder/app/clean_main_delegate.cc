@@ -14,6 +14,7 @@
 #include "traceshield/browser/clean_content_browser_client.h"
 #include "traceshield/common/clean_content_client.h"
 #include "traceshield/renderer/clean_content_renderer_client.h"
+#include "traceshield/utility/clean_content_utility_client.h"
 #include "content/public/common/content_switches.h"
 #include "sandbox/policy/switches.h"
 #include "ui/base/resource/resource_bundle.h"
@@ -94,6 +95,11 @@ content::ContentRendererClient*
 CleanMainDelegate::CreateContentRendererClient() {
   renderer_client_ = std::make_unique<CleanContentRendererClient>();
   return renderer_client_.get();
+}
+
+content::ContentUtilityClient* CleanMainDelegate::CreateContentUtilityClient() {
+  utility_client_ = std::make_unique<CleanContentUtilityClient>();
+  return utility_client_.get();
 }
 
 }  // namespace clean_engine

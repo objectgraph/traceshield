@@ -8,6 +8,7 @@
 #include "base/feature_list.h"
 #include "base/files/file_util.h"
 #include "base/memory/weak_ptr.h"
+#include "base/strings/string_number_conversions.h"
 #include "traceshield/adblock/adblock_url_loader_factory.h"
 #include "traceshield/adblock/clean_adblock_manager.h"
 #include "traceshield/browser/clean_browser_context.h"
@@ -16,6 +17,8 @@
 #include "traceshield/browser/clean_webauthn_mac.h"
 #include "traceshield/browser/clean_window.h"
 #include "components/embedder_support/user_agent_utils.h"
+#include "components/printing/browser/headless/headless_print_manager.h"
+#include "components/printing/common/print.mojom.h"
 #include "content/public/browser/devtools_manager_delegate.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/service_worker_version_base_info.h"
@@ -28,12 +31,14 @@
 #include "net/dns/public/dns_over_https_config.h"
 #include "net/dns/public/insecure_dns_mode.h"
 #include "net/dns/public/secure_dns_mode.h"
+#include "net/http/http_request_headers.h"
 #include "net/http/http_util.h"
 #include "services/network/public/cpp/transferable_directory.h"
 #include "services/network/public/cpp/url_loader_factory_builder.h"
 #include "services/network/public/mojom/network_context.mojom.h"
 #include "services/network/public/mojom/network_service.mojom.h"
 #include "services/network/public/mojom/websocket.mojom.h"
+#include "third_party/blink/public/common/associated_interfaces/associated_interface_registry.h"
 #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
 #include "third_party/blink/public/common/web_preferences/web_preferences.h"
 #include "third_party/blink/public/mojom/badging/badging.mojom.h"
@@ -161,29 +166,28 @@ std::string CleanContentBrowserClient::GetUserAgent() {
 
 blink::UserAgentMetadata CleanContentBrowserClient::GetUserAgentMetadata() {
   blink::UserAgentMetadata meta = embedder_support::GetUserAgentMetadata();
-  auto has_brand = [](const blink::UserAgentBrandList& list,
-                      const std::string& name) {
-    for (const auto& entry : list) {
-      if (entry.brand == name) {
-        return true;
-      }
-    }
-    return false;
-  };
-  if (!has_brand(meta.brand_version_list, "Google Chrome")) {
-    meta.brand_version_list.emplace_back("Google Chrome",
-                                         CLEAN_ENGINE_MAJOR_VERSION);
-  }
-  if (!has_brand(meta.brand_full_version_list, "Google Chrome")) {
-    meta.brand_full_version_list.emplace_back("Google Chrome",
-                                              CLEAN_ENGINE_VERSION);
+  // Use Chromium's deterministic brand-list permutation with "Google Chrome"
+  // so Sec-CH-UA and navigator.userAgentData match the Chrome/MAJOR User-Agent
+  // string and real desktop Chrome's exact GREASE brand ordering.
+  int major_ver = 0;
+  if (base::StringToInt(CLEAN_ENGINE_MAJOR_VERSION, &major_ver) &&
+      major_ver > 0) {
+    meta.brand_version_list = embedder_support::GenerateBrandVersionList(
+        major_ver, "Google Chrome", CLEAN_ENGINE_MAJOR_VERSION,
+        blink::UserAgentBrandVersionType::kMajorVersion);
+    meta.brand_full_version_list = embedder_support::GenerateBrandVersionList(
+        major_ver, "Google Chrome", CLEAN_ENGINE_VERSION,
+        blink::UserAgentBrandVersionType::kFullVersion);
   }
   return meta;
 }
 
 base::FilePath
 CleanContentBrowserClient::GetSandboxedStorageServiceDataDirectory() {
-  return browser_context()->GetPath();
+  if (auto* ctx = browser_context()) {
+    return ctx->GetPath();
+  }
+  return base::FilePath();
 }
 
 void CleanContentBrowserClient::OnNetworkServiceCreated(
@@ -267,7 +271,10 @@ void CleanContentBrowserClient::ConfigureNetworkContextParams(
 
 std::vector<base::FilePath>
 CleanContentBrowserClient::GetNetworkContextsParentDirectory() {
-  return {browser_context()->GetPath()};
+  if (auto* ctx = browser_context()) {
+    return {ctx->GetPath()};
+  }
+  return {};
 }
 
 void CleanContentBrowserClient::WillCreateURLLoaderFactory(
@@ -344,6 +351,12 @@ void CleanContentBrowserClient::CreateWebSocket(
       page_url = frame->GetMainFrame()->GetLastCommittedURL();
     }
   }
+  // ServiceWorker and SharedWorker WebSockets pass frame == nullptr; fall back
+  // to site_for_cookies so $third-party, $domain=, and per-site Shield pause
+  // still evaluate against the worker's top-level site.
+  if (!page_url.is_valid() && !site_for_cookies.IsNull()) {
+    page_url = site_for_cookies.RepresentativeUrl();
+  }
 
   auto result = CleanAdblockManager::Get()->CheckNetwork(
       url, page_url, "websocket", "get");
@@ -359,7 +372,15 @@ void CleanContentBrowserClient::CreateWebSocket(
     return;
   }
 
-  std::move(factory).Run(url, /*additional_headers=*/{},
+  // When WillInterceptWebSocket returns true, Chromium delegates adding the
+  // User-Agent header to CreateWebSocket.
+  std::vector<network::mojom::HttpHeaderPtr> additional_headers;
+  if (user_agent.has_value() && !user_agent->empty()) {
+    additional_headers.push_back(network::mojom::HttpHeader::New(
+        net::HttpRequestHeaders::kUserAgent, *user_agent));
+  }
+
+  std::move(factory).Run(url, std::move(additional_headers),
                          std::move(handshake_client),
                          mojo::NullRemote(), std::move(options.header_client));
 }
@@ -396,6 +417,21 @@ void CleanContentBrowserClient::RegisterBrowserInterfaceBindersForFrame(
       &EmptyFrameBinder<blink::mojom::SubAppsService>);
   map->Add<blink::mojom::WebPrintingService>(
       &EmptyFrameBinder<blink::mojom::WebPrintingService>);
+}
+
+void CleanContentBrowserClient::
+    RegisterAssociatedInterfaceBindersForRenderFrameHost(
+        content::RenderFrameHost& render_frame_host,
+        blink::AssociatedInterfaceRegistry& associated_registry) {
+  associated_registry.AddInterface<printing::mojom::PrintManagerHost>(
+      base::BindRepeating(
+          [](content::RenderFrameHost* rfh,
+             mojo::PendingAssociatedReceiver<printing::mojom::PrintManagerHost>
+                 receiver) {
+            headless::HeadlessPrintManager::BindPrintManagerHost(
+                std::move(receiver), rfh);
+          },
+          &render_frame_host));
 }
 
 void CleanContentBrowserClient::RegisterBrowserInterfaceBindersForServiceWorker(

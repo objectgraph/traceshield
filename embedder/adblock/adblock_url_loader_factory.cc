@@ -13,6 +13,7 @@
 #include "base/containers/span.h"
 #include "base/functional/bind.h"
 #include "base/memory/scoped_refptr.h"
+#include "base/strings/escape.h"
 #include "base/strings/string_util.h"
 #include "base/time/time.h"
 #include "content/public/browser/browser_task_traits.h"
@@ -21,8 +22,11 @@
 #include "mojo/public/cpp/bindings/receiver.h"
 #include "mojo/public/cpp/bindings/remote.h"
 #include "mojo/public/cpp/system/data_pipe.h"
+#include "mojo/public/cpp/system/simple_watcher.h"
 #include "net/base/net_errors.h"
+#include "net/http/http_content_disposition.h"
 #include "net/http/http_response_headers.h"
+#include "net/http/http_util.h"
 #include "net/url_request/redirect_info.h"
 #include "services/network/public/cpp/content_security_policy/content_security_policy.h"
 #include "services/network/public/cpp/http_request_headers_update_params.h"
@@ -93,6 +97,256 @@ void NotifyWindowBlockedOnUI(base::WeakPtr<content::WebContents> web_contents,
   }
 }
 
+void NotifyWindowPdfLoadedOnUI(base::WeakPtr<content::WebContents> web_contents,
+                               GURL pdf_url,
+                               std::string filename,
+                               std::string pdf_bytes) {
+  if (!web_contents) {
+    return;
+  }
+  if (CleanWindow* win = CleanWindow::FromWebContents(web_contents.get())) {
+    win->OnPdfDocumentLoaded(web_contents.get(), pdf_url, filename,
+                             std::move(pdf_bytes));
+  }
+}
+
+std::string ExtractPdfFilename(const GURL& url,
+                               const net::HttpResponseHeaders* headers) {
+  if (headers) {
+    if (std::optional<std::string> disp =
+            headers->GetNormalizedHeader("Content-Disposition")) {
+      net::HttpContentDisposition cd(*disp, "utf-8");
+      if (!cd.filename().empty()) {
+        return cd.filename();
+      }
+    }
+  }
+  std::string path = url.ExtractFileName();
+  if (!path.empty()) {
+    return base::UnescapeBinaryURLComponent(path);
+  }
+  return "document.pdf";
+}
+
+bool IsInlinePdfResponse(const network::mojom::URLResponseHeadPtr& head,
+                         const GURL& url) {
+  if (!head) {
+    return false;
+  }
+  if (head->headers) {
+    int code = head->headers->response_code();
+    if (code < 200 || code >= 300) {
+      return false;
+    }
+  }
+  std::string mime = base::ToLowerASCII(head->mime_type);
+  if (mime == "application/pdf" || mime == "text/pdf") {
+    return true;
+  }
+  if (head->headers) {
+    std::string header_mime;
+    if (head->headers->GetMimeType(&header_mime)) {
+      std::string lower = base::ToLowerASCII(header_mime);
+      if (lower == "application/pdf" || lower == "text/pdf") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool DeliverSyntheticHtmlResponse(const std::string& html,
+                                  network::mojom::URLLoaderClient* client) {
+  auto headers = net::HttpResponseHeaders::TryToCreate("HTTP/1.1 200 OK");
+  if (!headers) {
+    return false;
+  }
+  headers->AddHeader("Content-Type", "text/html; charset=utf-8");
+  headers->AddHeader("Cache-Control", "no-store");
+
+  auto head = network::mojom::URLResponseHead::New();
+  head->headers = headers;
+  head->mime_type = "text/html";
+  head->charset = "utf-8";
+  head->content_length = static_cast<int64_t>(html.size());
+  head->encoded_data_length = static_cast<int64_t>(html.size());
+  head->request_time = base::Time::Now();
+  head->response_time = head->request_time;
+
+  MojoCreateDataPipeOptions pipe_opts;
+  pipe_opts.struct_size = sizeof(MojoCreateDataPipeOptions);
+  pipe_opts.flags = MOJO_CREATE_DATA_PIPE_FLAG_NONE;
+  pipe_opts.element_num_bytes = 1;
+  pipe_opts.capacity_num_bytes =
+      static_cast<uint32_t>(std::max<size_t>(html.size(), 4096));
+
+  mojo::ScopedDataPipeProducerHandle producer;
+  mojo::ScopedDataPipeConsumerHandle consumer;
+  if (mojo::CreateDataPipe(&pipe_opts, producer, consumer) != MOJO_RESULT_OK) {
+    return false;
+  }
+  if (!html.empty()) {
+    size_t written = 0;
+    MojoResult res = producer->WriteData(base::as_byte_span(html),
+                                         MOJO_WRITE_DATA_FLAG_NONE, written);
+    if (res != MOJO_RESULT_OK || written != html.size()) {
+      return false;
+    }
+  }
+  producer.reset();
+
+  client->OnReceiveResponse(std::move(head), std::move(consumer), std::nullopt);
+  network::URLLoaderCompletionStatus status(net::OK);
+  const base::ByteSize bytes(html.size());
+  status.encoded_data_length = bytes;
+  status.encoded_body_length = bytes;
+  status.decoded_body_length = bytes;
+  client->OnComplete(status);
+  return true;
+}
+
+// Self-owning async collector that drains an intercepted main-frame
+// `application/pdf` Mojo data pipe into memory (up to 256 MB, zero disk writes
+// for Incognito safety) and delivers the completed PDF bytes to CleanWindow's
+// native macOS PDFKit viewer.
+class PdfResponseCollector : public network::mojom::URLLoaderClient {
+ public:
+  static constexpr size_t kMaxInlinePdfBytes = 256u * 1024u * 1024u;
+
+  PdfResponseCollector(
+      mojo::Remote<network::mojom::URLLoader> target_loader,
+      mojo::PendingReceiver<network::mojom::URLLoaderClient> client_receiver,
+      mojo::ScopedDataPipeConsumerHandle body,
+      GURL pdf_url,
+      std::string filename,
+      base::WeakPtr<content::WebContents> web_contents)
+      : target_loader_(std::move(target_loader)),
+        client_receiver_(this, std::move(client_receiver)),
+        body_(std::move(body)),
+        watcher_(FROM_HERE, mojo::SimpleWatcher::ArmingPolicy::MANUAL),
+        pdf_url_(std::move(pdf_url)),
+        filename_(std::move(filename)),
+        web_contents_(std::move(web_contents)) {
+    client_receiver_.set_disconnect_handler(base::BindOnce(
+        &PdfResponseCollector::OnClientDisconnect, base::Unretained(this)));
+    if (!body_.is_valid()) {
+      pipe_closed_ = true;
+      MaybeFinish();
+      return;
+    }
+    MojoResult rv = watcher_.Watch(
+        body_.get(),
+        MOJO_HANDLE_SIGNAL_READABLE | MOJO_HANDLE_SIGNAL_PEER_CLOSED,
+        MOJO_TRIGGER_CONDITION_SIGNALS_SATISFIED,
+        base::BindRepeating(&PdfResponseCollector::OnPipeReady,
+                            base::Unretained(this)));
+    if (rv != MOJO_RESULT_OK) {
+      pipe_closed_ = true;
+      MaybeFinish();
+      return;
+    }
+    watcher_.ArmOrNotify();
+  }
+
+  ~PdfResponseCollector() override = default;
+
+  // network::mojom::URLLoaderClient:
+  void OnReceiveEarlyHints(network::mojom::EarlyHintsPtr) override {}
+  void OnReceiveResponse(network::mojom::URLResponseHeadPtr,
+                         mojo::ScopedDataPipeConsumerHandle,
+                         std::optional<mojo_base::BigBuffer>) override {}
+  void OnReceiveRedirect(const net::RedirectInfo&,
+                         network::mojom::URLResponseHeadPtr) override {}
+  void OnUploadProgress(int64_t, int64_t, OnUploadProgressCallback cb) override {
+    if (cb) {
+      std::move(cb).Run();
+    }
+  }
+  void OnTransferSizeUpdated(int32_t) override {}
+
+  void OnComplete(const network::URLLoaderCompletionStatus& status) override {
+    completed_ = true;
+    net_error_ = status.error_code;
+    MaybeFinish();
+  }
+
+ private:
+  void OnClientDisconnect() {
+    completed_ = true;
+    MaybeFinish();
+  }
+
+  void OnPipeReady(MojoResult result, const mojo::HandleSignalsState& state) {
+    if (!web_contents_) {
+      delete this;
+      return;
+    }
+    if (result != MOJO_RESULT_OK) {
+      pipe_closed_ = true;
+      watcher_.Cancel();
+      body_.reset();
+      MaybeFinish();
+      return;
+    }
+    while (true) {
+      base::span<const uint8_t> chunk;
+      MojoResult rv =
+          body_->BeginReadData(MOJO_BEGIN_READ_DATA_FLAG_NONE, chunk);
+      if (rv == MOJO_RESULT_OK) {
+        if (bytes_.size() + chunk.size() > kMaxInlinePdfBytes) {
+          body_->EndReadData(chunk.size());
+          overflowed_ = true;
+          pipe_closed_ = true;
+          watcher_.Cancel();
+          body_.reset();
+          MaybeFinish();
+          return;
+        }
+        bytes_.append(reinterpret_cast<const char*>(chunk.data()),
+                      chunk.size());
+        body_->EndReadData(chunk.size());
+      } else if (rv == MOJO_RESULT_SHOULD_WAIT) {
+        watcher_.ArmOrNotify();
+        return;
+      } else {
+        pipe_closed_ = true;
+        watcher_.Cancel();
+        body_.reset();
+        MaybeFinish();
+        return;
+      }
+    }
+  }
+
+  void MaybeFinish() {
+    if (!pipe_closed_ || !completed_) {
+      return;
+    }
+    if (!overflowed_ && net_error_ == net::OK && !bytes_.empty() &&
+        web_contents_) {
+      content::GetUIThreadTaskRunner({})->PostTask(
+          FROM_HERE,
+          base::BindOnce(&NotifyWindowPdfLoadedOnUI, std::move(web_contents_),
+                         std::move(pdf_url_), std::move(filename_),
+                         std::move(bytes_)));
+    }
+    delete this;
+  }
+
+  mojo::Remote<network::mojom::URLLoader> target_loader_;
+  mojo::Receiver<network::mojom::URLLoaderClient> client_receiver_;
+  mojo::ScopedDataPipeConsumerHandle body_;
+  mojo::SimpleWatcher watcher_;
+  GURL pdf_url_;
+  std::string filename_;
+  base::WeakPtr<content::WebContents> web_contents_;
+  std::string bytes_;
+  bool pipe_closed_ = false;
+  bool completed_ = false;
+  bool overflowed_ = false;
+  int net_error_ = net::OK;
+};
+
 // Parses a `data:<mime>;base64,<payload>` surrogate URI returned by
 // adblock-rust and delivers it directly to |client| as an in-memory 200 OK
 // response (zero network traffic, keeps pages from triggering anti-adblock).
@@ -109,10 +363,19 @@ bool TryServeSurrogateResponse(
   if (marker_pos == std::string::npos) {
     return false;
   }
-  std::string mime =
+  std::string raw_mime =
       data_url.substr(kDataPrefix.size(), marker_pos - kDataPrefix.size());
+  if (raw_mime.empty() || !net::HttpUtil::IsValidHeaderValue(raw_mime)) {
+    raw_mime = "application/octet-stream";
+  }
+  std::string mime;
+  std::string charset;
+  bool had_charset = false;
+  net::HttpUtil::ParseContentType(raw_mime, &mime, &charset, &had_charset,
+                                  nullptr);
   if (mime.empty()) {
     mime = "application/octet-stream";
+    raw_mime = mime;
   }
   std::string_view b64_payload =
       std::string_view(data_url).substr(marker_pos + kBase64Marker.size());
@@ -126,13 +389,15 @@ bool TryServeSurrogateResponse(
   if (!headers) {
     return false;
   }
-  headers->AddHeader("Content-Type", mime);
+  headers->AddHeader("Content-Type", raw_mime);
   headers->AddHeader("Access-Control-Allow-Origin", "*");
+  headers->AddHeader("Cross-Origin-Resource-Policy", "cross-origin");
   headers->AddHeader("Cache-Control", "no-store");
 
   auto head = network::mojom::URLResponseHead::New();
   head->headers = headers;
   head->mime_type = mime;
+  head->charset = charset;
   head->content_length = static_cast<int64_t>(body.size());
   head->encoded_data_length = static_cast<int64_t>(body.size());
   head->request_time = base::Time::Now();
@@ -240,6 +505,9 @@ class AdblockProxyingURLLoader : public network::mojom::URLLoader,
       const std::optional<GURL>& new_url) override {
     if (new_url.has_value() && new_url->is_valid()) {
       current_url_ = *new_url;
+      if (is_main_doc_) {
+        source_url_ = *new_url;
+      }
     }
     if (target_loader_) {
       target_loader_->FollowRedirect(std::move(headers_update_params), new_url);
@@ -262,23 +530,51 @@ class AdblockProxyingURLLoader : public network::mojom::URLLoader,
       network::mojom::URLResponseHeadPtr head,
       mojo::ScopedDataPipeConsumerHandle body,
       std::optional<mojo_base::BigBuffer> cached_metadata) override {
-    if (head &&
+    if (is_main_doc_ && web_contents_ && IsInlinePdfResponse(head, current_url_)) {
+      std::string filename =
+          ExtractPdfFilename(current_url_, head->headers.get());
+      std::string escaped_title = base::EscapeForHTML(filename);
+      std::string html =
+          "<!doctype html><html><head><meta charset='utf-8'><title>" +
+          escaped_title +
+          "</title><style>"
+          "html,body{margin:0;height:100%;display:flex;align-items:center;"
+          "justify-content:center;font:13px -apple-system,sans-serif;"
+          "background:#f5f5f7;color:#6e6e73;}"
+          "@media(prefers-color-scheme:dark){html,body{background:#1c1c1e;color:#98989d;}}"
+          "</style></head><body>Loading PDF…</body></html>";
+      auto pending_client = target_client_receiver_.Unbind();
+      new PdfResponseCollector(std::move(target_loader_),
+                               std::move(pending_client), std::move(body),
+                               current_url_, std::move(filename),
+                               web_contents_);
+      DeliverSyntheticHtmlResponse(html, forwarding_client_.get());
+      DestroySelf();
+      return;
+    }
+
+    const bool is_cf_challenge =
+        head && head->headers &&
+        head->headers->HasHeaderValue("cf-mitigated", "challenge");
+    if (head && !is_cf_challenge &&
         (resource_type_ == "document" || resource_type_ == "sub_frame")) {
       std::string csp = CleanAdblockManager::Get()->GetCspDirectives(
           current_url_, source_url_, resource_type_, method_);
-      if (!csp.empty()) {
+      if (!csp.empty() && net::HttpUtil::IsValidHeaderValue(csp)) {
         if (head->headers) {
           head->headers->AddHeader("Content-Security-Policy", csp);
         }
-        if (!head->parsed_headers) {
-          head->parsed_headers = network::mojom::ParsedHeaders::New();
-        }
-        auto parsed = network::ParseContentSecurityPolicies(
-            csp, network::mojom::ContentSecurityPolicyType::kEnforce,
-            network::mojom::ContentSecurityPolicySource::kHTTP, current_url_);
-        for (auto& policy : parsed) {
-          head->parsed_headers->content_security_policy.push_back(
-              std::move(policy));
+        // Only append to parsed_headers when it was already populated; if null,
+        // leave it null so Chromium's NavigationURLLoaderImpl::ParseHeaders
+        // parses ALL real HTTP security headers together with the added CSP.
+        if (head->parsed_headers) {
+          auto parsed = network::ParseContentSecurityPolicies(
+              csp, network::mojom::ContentSecurityPolicyType::kEnforce,
+              network::mojom::ContentSecurityPolicySource::kHTTP, current_url_);
+          for (auto& policy : parsed) {
+            head->parsed_headers->content_security_policy.push_back(
+                std::move(policy));
+          }
         }
       }
     }
@@ -301,6 +597,9 @@ class AdblockProxyingURLLoader : public network::mojom::URLLoader,
     }
 
     current_url_ = redirect_info.new_url;
+    if (is_main_doc_) {
+      source_url_ = redirect_info.new_url;
+    }
     method_ = redirect_info.new_method;
     forwarding_client_->OnReceiveRedirect(redirect_info, std::move(head));
   }

@@ -1,6 +1,7 @@
 #include "traceshield/browser/clean_bookmarks.h"
 #include "traceshield/browser/clean_browser_context.h"
 #include "traceshield/browser/clean_content_browser_client.h"
+#include "traceshield/browser/clean_pdf_view_mac.h"
 #include "traceshield/browser/clean_window.h"
 
 #import <Cocoa/Cocoa.h>
@@ -34,7 +35,7 @@
 @end
 
 @implementation CleanShieldPopoverController {
-  raw_ptr<clean_engine::CleanWindow> _owner;
+  base::WeakPtr<clean_engine::CleanWindow> _owner;
   NSTextField* __strong _hostLabel;
   NSSwitch* __strong _siteSwitch;
   NSSwitch* __strong _globalSwitch;
@@ -47,7 +48,7 @@
 
 - (instancetype)initWithWindow:(clean_engine::CleanWindow*)owner {
   if ((self = [super initWithNibName:nil bundle:nil])) {
-    _owner = owner;
+    _owner = owner ? owner->GetWeakPtr() : nullptr;
   }
   return self;
 }
@@ -251,10 +252,15 @@
 @property(readonly) NSWindow* window;
 @property(strong) NSPopover* shieldPopover;
 @property(strong) CleanShieldPopoverController* shieldController;
+@property(weak) NSTextField* findField;
 - (instancetype)initWithWindow:(clean_engine::CleanWindow*)owner
                       nsWindow:(NSWindow*)window;
 - (clean_engine::CleanWindow*)owner;
+- (void)detachAndCloseWindow;
 - (void)hideAutocomplete;
+- (void)findPrevClicked:(id)sender;
+- (void)findNextClicked:(id)sender;
+- (void)findCloseClicked:(id)sender;
 - (void)autocompleteRowClicked:(id)sender;
 - (void)toggleShieldPopover:(id)sender;
 - (void)toggleBookmarkClicked:(id)sender;
@@ -511,6 +517,7 @@ std::optional<size_t> TabIndexAtBarX(CleanWindow* win,
 @synthesize window = _window;
 @synthesize shieldPopover = _shieldPopover;
 @synthesize shieldController = _shieldController;
+@synthesize findField = _findField;
 
 - (instancetype)initWithWindow:(clean_engine::CleanWindow*)owner
                       nsWindow:(NSWindow*)window {
@@ -653,6 +660,25 @@ std::optional<size_t> TabIndexAtBarX(CleanWindow* win,
   [self hideAutocomplete];
 }
 
+- (void)detachAndCloseWindow {
+  [self hideAutocomplete];
+  if (_shieldPopover.shown) {
+    [_shieldPopover close];
+  }
+  _shieldPopover = nil;
+  _shieldController = nil;
+  _owner = nullptr;
+  NSWindow* win = _window;
+  _window = nil;
+  if (win) {
+    for (NSWindow* sheet in [win.sheets copy]) {
+      [win endSheet:sheet returnCode:NSModalResponseAbort];
+    }
+    win.delegate = nil;
+    [win close];
+  }
+}
+
 - (BOOL)windowShouldClose:(id)sender {
   CHECK_EQ(base::apple::ObjCCastStrict<NSWindow>(sender), _window);
   [self hideAutocomplete];
@@ -697,17 +723,29 @@ std::optional<size_t> TabIndexAtBarX(CleanWindow* win,
 }
 
 - (void)performAction:(id)sender {
-  _owner->ActionPerformed(static_cast<int>([sender tag]));
+  if (_owner) {
+    _owner->ActionPerformed(static_cast<int>([sender tag]));
+  }
 }
 
 - (void)controlTextDidChange:(NSNotification*)notification {
+  NSTextField* field = base::apple::ObjCCast<NSTextField>(notification.object);
+  if (!field) {
+    return;
+  }
+  if (field == _findField) {
+    if (_owner) {
+      NSText* editor = [field currentEditor];
+      NSString* text = editor ? editor.string : field.stringValue;
+      _owner->FindInPage(base::SysNSStringToUTF16(text ?: @""),
+                         /*forward=*/true, /*new_session=*/true);
+    }
+    return;
+  }
   if (_applyingAutocomplete) {
     return;
   }
-  NSTextField* urlField = base::apple::ObjCCast<NSTextField>(notification.object);
-  if (!urlField) {
-    return;
-  }
+  NSTextField* urlField = field;
   NSText* editor = [urlField currentEditor];
   if (!editor) {
     [self hideAutocomplete];
@@ -760,6 +798,27 @@ std::optional<size_t> TabIndexAtBarX(CleanWindow* win,
 - (BOOL)control:(NSControl*)control
                textView:(NSTextView*)textView
     doCommandBySelector:(SEL)commandSelector {
+  if (control == _findField) {
+    if (commandSelector == @selector(insertNewline:)) {
+      if (_owner) {
+        NSEventModifierFlags mods = NSApp.currentEvent.modifierFlags;
+        if (mods & NSEventModifierFlagShift) {
+          _owner->FindPrevious();
+        } else {
+          _owner->FindNext();
+        }
+      }
+      return YES;
+    }
+    if (commandSelector == @selector(cancelOperation:)) {
+      if (_owner) {
+        _owner->HideFindBar();
+      }
+      return YES;
+    }
+    return NO;
+  }
+
   if (commandSelector == @selector(deleteBackward:) ||
       commandSelector == @selector(deleteForward:) ||
       commandSelector == @selector(deleteWordBackward:) ||
@@ -974,7 +1033,28 @@ std::optional<size_t> TabIndexAtBarX(CleanWindow* win,
   }
 }
 
+- (void)findPrevClicked:(id)sender {
+  if (_owner) {
+    _owner->FindPrevious();
+  }
+}
+
+- (void)findNextClicked:(id)sender {
+  if (_owner) {
+    _owner->FindNext();
+  }
+}
+
+- (void)findCloseClicked:(id)sender {
+  if (_owner) {
+    _owner->HideFindBar();
+  }
+}
+
 - (void)toggleShieldPopover:(id)sender {
+  if (!_owner) {
+    return;
+  }
   if (!_shieldPopover) {
     _shieldController = [[CleanShieldPopoverController alloc] initWithWindow:_owner];
     _shieldPopover = [[NSPopover alloc] init];
@@ -1006,7 +1086,7 @@ std::optional<size_t> TabIndexAtBarX(CleanWindow* win,
 @end
 
 @implementation CleanPageContextMenuHandler {
-  raw_ptr<clean_engine::CleanWindow> _owner;
+  base::WeakPtr<clean_engine::CleanWindow> _owner;
   base::WeakPtr<content::WebContents> _wc;
   content::GlobalRenderFrameHostId _rfhId;
   GURL _linkURL;
@@ -1025,7 +1105,7 @@ std::optional<size_t> TabIndexAtBarX(CleanWindow* win,
                              x:(int)x
                              y:(int)y {
   if ((self = [super init])) {
-    _owner = owner;
+    _owner = owner ? owner->GetWeakPtr() : nullptr;
     _wc = wc ? wc->GetWeakPtr() : nullptr;
     _rfhId = rfh_id;
     _linkURL = link_url;
@@ -1173,6 +1253,8 @@ constexpr CGFloat kShieldButtonWidth = 104;
 constexpr CGFloat kControlHeight = 24;
 constexpr CGFloat kMinWindowWidth = 520;
 constexpr CGFloat kMinWindowHeight = 340;
+constexpr CGFloat kFindBarWidth = 352;
+constexpr CGFloat kFindBarHeight = 38;
 
 struct MacWindowState {
   CleanWindowDelegate* __strong delegate = nil;
@@ -1180,6 +1262,11 @@ struct MacWindowState {
   NSView* __weak toolbar_view = nil;
   NSView* __weak bookmarks_bar_view = nil;
   NSView* __weak content_container = nil;
+  NSVisualEffectView* __weak find_bar_view = nil;
+  NSTextField* __weak find_field = nil;
+  NSTextField* __weak find_count_label = nil;
+  NSButton* __weak find_prev_button = nil;
+  NSButton* __weak find_next_button = nil;
   NSTextField* __weak url_field = nil;
   NSButton* __weak back_button = nil;
   NSButton* __weak forward_button = nil;
@@ -1187,6 +1274,7 @@ struct MacWindowState {
   NSButton* __weak stop_button = nil;
   NSButton* __weak bookmark_button = nil;
   NSButton* __weak shield_button = nil;
+  std::map<content::WebContents*, CleanPdfContainerView* __strong> pdf_views;
   bool tab_fullscreen = false;
   bool was_window_fullscreen = false;
 };
@@ -1691,6 +1779,11 @@ void LayoutMacChrome(CleanWindow* win) {
   if (state.content_container) {
     state.content_container.frame = NSMakeRect(0, 0, w, content_h);
     if (content::WebContents* wc = win->web_contents()) {
+      auto pdf_it = state.pdf_views.find(wc);
+      if (pdf_it != state.pdf_views.end() && pdf_it->second &&
+          pdf_it->second.superview == state.content_container) {
+        pdf_it->second.frame = state.content_container.bounds;
+      }
       NSView* web_view = wc->GetNativeView().GetNativeNSView();
       if (web_view && web_view.superview == state.content_container) {
         web_view.frame = state.content_container.bounds;
@@ -1698,6 +1791,13 @@ void LayoutMacChrome(CleanWindow* win) {
                              static_cast<int>(content_h)));
       }
     }
+  }
+
+  if (state.find_bar_view) {
+    CGFloat fx = std::max<CGFloat>(10.0, w - kFindBarWidth - 14.0);
+    CGFloat fy = std::max<CGFloat>(10.0, content_h - kFindBarHeight - 10.0);
+    state.find_bar_view.frame =
+        NSMakeRect(fx, fy, kFindBarWidth, kFindBarHeight);
   }
 }
 
@@ -1990,6 +2090,80 @@ void CleanWindow::PlatformCreateWindow(const gfx::Size& initial_size) {
   [content addSubview:container];
   state.content_container = container;
 
+  // Floating top-right macOS Find Bar (works for both web pages and PDFs).
+  CGFloat find_x = std::max<CGFloat>(10.0, width - kFindBarWidth - 14.0);
+  CGFloat find_y = std::max<CGFloat>(
+      10.0, NSHeight(container_frame) - kFindBarHeight - 10.0);
+  NSVisualEffectView* find_bar = [[NSVisualEffectView alloc]
+      initWithFrame:NSMakeRect(find_x, find_y, kFindBarWidth, kFindBarHeight)];
+  find_bar.material = NSVisualEffectMaterialPopover;
+  find_bar.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+  find_bar.state = NSVisualEffectStateActive;
+  find_bar.wantsLayer = YES;
+  find_bar.layer.cornerRadius = 10.0;
+  find_bar.layer.masksToBounds = YES;
+  find_bar.layer.borderWidth = 0.75;
+  find_bar.layer.borderColor =
+      [[NSColor separatorColor] colorWithAlphaComponent:0.65].CGColor;
+  find_bar.hidden = YES;
+
+  NSTextField* find_field =
+      [[NSTextField alloc] initWithFrame:NSMakeRect(10, 7, 178, 24)];
+  find_field.placeholderString = @"Find in page…";
+  find_field.font = [NSFont systemFontOfSize:12];
+  find_field.bezelStyle = NSTextFieldRoundedBezel;
+  find_field.focusRingType = NSFocusRingTypeExterior;
+  find_field.delegate = delegate;
+  delegate.findField = find_field;
+  [find_bar addSubview:find_field];
+
+  NSTextField* find_count = [NSTextField labelWithString:@""];
+  find_count.font =
+      [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
+  find_count.textColor = [NSColor secondaryLabelColor];
+  find_count.alignment = NSTextAlignmentRight;
+  find_count.frame = NSMakeRect(190, 11, 66, 16);
+  [find_bar addSubview:find_count];
+
+  auto make_find_btn = [&](NSRect frame, NSString* symbol, NSString* fallback,
+                           NSString* tip, SEL action) {
+    NSButton* b = [[NSButton alloc] initWithFrame:frame];
+    b.bordered = NO;
+    b.bezelStyle = NSBezelStyleTexturedRounded;
+    b.toolTip = tip;
+    b.target = delegate;
+    b.action = action;
+    NSImage* img = [NSImage imageWithSystemSymbolName:symbol
+                             accessibilityDescription:tip];
+    if (img) {
+      NSImageSymbolConfiguration* cfg =
+          [NSImageSymbolConfiguration configurationWithPointSize:12
+                                                          weight:NSFontWeightMedium];
+      b.image = [img imageWithSymbolConfiguration:cfg];
+      b.imagePosition = NSImageOnly;
+    } else {
+      b.title = fallback;
+    }
+    [find_bar addSubview:b];
+    return b;
+  };
+
+  NSButton* prev_btn =
+      make_find_btn(NSMakeRect(260, 7, 26, 24), @"chevron.up", @"▲",
+                    @"Previous Match (⇧⌘G)", @selector(findPrevClicked:));
+  NSButton* next_btn =
+      make_find_btn(NSMakeRect(288, 7, 26, 24), @"chevron.down", @"▼",
+                    @"Next Match (⌘G)", @selector(findNextClicked:));
+  make_find_btn(NSMakeRect(318, 7, 24, 24), @"xmark", @"×",
+                @"Close Find Bar (Esc)", @selector(findCloseClicked:));
+
+  [content addSubview:find_bar];
+  state.find_bar_view = find_bar;
+  state.find_field = find_field;
+  state.find_count_label = find_count;
+  state.find_prev_button = prev_btn;
+  state.find_next_button = next_btn;
+
   if (!ShouldHideToolbar()) {
     RebuildMacBookmarksBar(this);
   }
@@ -2023,6 +2197,16 @@ void CleanWindow::PlatformDetachTabView(content::WebContents* wc) {
   if (!wc) {
     return;
   }
+  if (g_window_map && g_window_map->contains(this)) {
+    MacWindowState& state = (*g_window_map)[this];
+    auto it = state.pdf_views.find(wc);
+    if (it != state.pdf_views.end()) {
+      if (it->second) {
+        [it->second removeFromSuperview];
+      }
+      state.pdf_views.erase(it);
+    }
+  }
   NSView* web_view = wc->GetNativeView().GetNativeNSView();
   [web_view removeFromSuperview];
 }
@@ -2035,19 +2219,38 @@ void CleanWindow::PlatformSetTabViewVisible(content::WebContents* wc,
   MacWindowState& state = (*g_window_map)[this];
   NSView* container = state.content_container;
   NSView* web_view = wc->GetNativeView().GetNativeNSView();
+  auto pdf_it = state.pdf_views.find(wc);
+  CleanPdfContainerView* pdf_view =
+      (pdf_it != state.pdf_views.end()) ? pdf_it->second : nil;
+
   if (visible) {
-    if (web_view.superview != container) {
-      web_view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-      web_view.hidden = NO;
-      [container addSubview:web_view];
-    }
     NSRect bounds = container.bounds;
-    web_view.frame = bounds;
-    web_view.hidden = NO;
-    web_view.needsDisplay = YES;
-    wc->Resize(gfx::Rect(0, 0, static_cast<int>(NSWidth(bounds)),
-                         static_cast<int>(NSHeight(bounds))));
+    if (pdf_view) {
+      if (web_view.superview != nil) {
+        [web_view removeFromSuperview];
+      }
+      if (pdf_view.superview != container) {
+        [container addSubview:pdf_view];
+      }
+      pdf_view.frame = bounds;
+      pdf_view.hidden = NO;
+      pdf_view.needsDisplay = YES;
+    } else {
+      if (web_view.superview != container) {
+        web_view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        web_view.hidden = NO;
+        [container addSubview:web_view];
+      }
+      web_view.frame = bounds;
+      web_view.hidden = NO;
+      web_view.needsDisplay = YES;
+      wc->Resize(gfx::Rect(0, 0, static_cast<int>(NSWidth(bounds)),
+                           static_cast<int>(NSHeight(bounds))));
+    }
   } else {
+    if (pdf_view && pdf_view.superview != nil) {
+      [pdf_view removeFromSuperview];
+    }
     if (web_view.superview != nil) {
       [web_view removeFromSuperview];
     }
@@ -2082,6 +2285,12 @@ void CleanWindow::PlatformFocusWebContents(content::WebContents* wc) {
   }
   MacWindowState& state = (*g_window_map)[this];
   NSWindow* window = state.delegate.window;
+  auto pdf_it = state.pdf_views.find(wc);
+  if (pdf_it != state.pdf_views.end() && pdf_it->second &&
+      pdf_it->second.window == window) {
+    [window makeFirstResponder:pdf_it->second];
+    return;
+  }
   if (content::RenderWidgetHostView* rwhv = wc->GetRenderWidgetHostView()) {
     NSView* rwhv_view = rwhv->GetNativeView().GetNativeNSView();
     if (rwhv_view && rwhv_view.window == window) {
@@ -2203,6 +2412,206 @@ void CleanWindow::PlatformUpdateBookmarksUI() {
   RebuildMacBookmarksBar(this);
 }
 
+void CleanWindow::PlatformUpdateFindBar(bool visible,
+                                        const std::u16string& query,
+                                        int active_ordinal,
+                                        int match_count,
+                                        bool has_query) {
+  if (!g_window_map || !g_window_map->contains(this)) {
+    return;
+  }
+  MacWindowState& state = (*g_window_map)[this];
+  if (!state.find_bar_view) {
+    return;
+  }
+  state.find_bar_view.hidden = visible ? NO : YES;
+  if (!visible) {
+    return;
+  }
+  LayoutMacChrome(this);
+
+  NSString* ns_query = base::SysUTF16ToNSString(query);
+  NSText* editor = [state.find_field currentEditor];
+  if (!editor || ![editor.string isEqualToString:ns_query]) {
+    state.find_field.stringValue = ns_query ?: @"";
+  }
+
+  if (!has_query) {
+    state.find_count_label.stringValue = @"";
+    state.find_count_label.textColor = [NSColor secondaryLabelColor];
+  } else if (match_count == 0) {
+    state.find_count_label.stringValue = @"0 of 0";
+    state.find_count_label.textColor = [NSColor systemRedColor];
+  } else {
+    state.find_count_label.stringValue =
+        [NSString stringWithFormat:@"%d of %d", active_ordinal, match_count];
+    state.find_count_label.textColor = [NSColor secondaryLabelColor];
+  }
+
+  BOOL nav_enabled = has_query && match_count > 0;
+  state.find_prev_button.enabled = nav_enabled;
+  state.find_next_button.enabled = nav_enabled;
+}
+
+void CleanWindow::PlatformFocusFindBar() {
+  if (!g_window_map || !g_window_map->contains(this)) {
+    return;
+  }
+  MacWindowState& state = (*g_window_map)[this];
+  if (!state.find_bar_view || !state.find_field) {
+    return;
+  }
+  state.find_bar_view.hidden = NO;
+  [state.delegate.window makeFirstResponder:state.find_field];
+  [state.find_field selectText:nil];
+}
+
+bool CleanWindow::PlatformSetTabPdf(content::WebContents* wc,
+                                    const std::string& filename,
+                                    const std::string& pdf_bytes) {
+  if (!g_window_map || !g_window_map->contains(this) || !wc ||
+      pdf_bytes.empty()) {
+    return false;
+  }
+  MacWindowState& state = (*g_window_map)[this];
+  NSData* data = [NSData dataWithBytes:pdf_bytes.data()
+                                length:pdf_bytes.size()];
+  NSString* name = base::SysUTF8ToNSString(filename);
+  NSRect frame = state.content_container ? state.content_container.bounds
+                                         : NSMakeRect(0, 0, 800, 600);
+  CleanPdfContainerView* view =
+      [[CleanPdfContainerView alloc] initWithFrame:frame
+                                              data:data
+                                          filename:name];
+  if (!view.isValid) {
+    return false;
+  }
+  auto prev = state.pdf_views.find(wc);
+  if (prev != state.pdf_views.end() && prev->second) {
+    [prev->second removeFromSuperview];
+  }
+  state.pdf_views[wc] = view;
+  return true;
+}
+
+void CleanWindow::PlatformClearTabPdf(content::WebContents* wc) {
+  if (!g_window_map || !g_window_map->contains(this) || !wc) {
+    return;
+  }
+  MacWindowState& state = (*g_window_map)[this];
+  auto it = state.pdf_views.find(wc);
+  if (it != state.pdf_views.end()) {
+    if (it->second) {
+      [it->second removeFromSuperview];
+    }
+    state.pdf_views.erase(it);
+  }
+}
+
+void CleanWindow::PlatformFindInPdf(content::WebContents* wc,
+                                    const std::u16string& query,
+                                    bool forward,
+                                    bool new_session,
+                                    int* out_active,
+                                    int* out_count) {
+  if (!g_window_map || !g_window_map->contains(this) || !wc) {
+    return;
+  }
+  MacWindowState& state = (*g_window_map)[this];
+  auto it = state.pdf_views.find(wc);
+  if (it == state.pdf_views.end() || !it->second) {
+    return;
+  }
+  [it->second findText:base::SysUTF16ToNSString(query)
+               forward:forward ? YES : NO
+            newSession:new_session ? YES : NO
+      outActiveOrdinal:out_active
+         outMatchCount:out_count];
+}
+
+void CleanWindow::PlatformClearFindInPdf(content::WebContents* wc) {
+  if (!g_window_map || !g_window_map->contains(this) || !wc) {
+    return;
+  }
+  MacWindowState& state = (*g_window_map)[this];
+  auto it = state.pdf_views.find(wc);
+  if (it != state.pdf_views.end() && it->second) {
+    [it->second clearFind];
+  }
+}
+
+void CleanWindow::PlatformZoomPdf(content::WebContents* wc, int delta) {
+  if (!g_window_map || !g_window_map->contains(this) || !wc) {
+    return;
+  }
+  MacWindowState& state = (*g_window_map)[this];
+  auto it = state.pdf_views.find(wc);
+  if (it == state.pdf_views.end() || !it->second) {
+    return;
+  }
+  if (delta > 0) {
+    [it->second zoomIn];
+  } else if (delta < 0) {
+    [it->second zoomOut];
+  } else {
+    [it->second resetZoom];
+  }
+}
+
+void CleanWindow::PlatformSavePdf(content::WebContents* wc) {
+  if (!g_window_map || !g_window_map->contains(this) || !wc) {
+    return;
+  }
+  MacWindowState& state = (*g_window_map)[this];
+  auto it = state.pdf_views.find(wc);
+  if (it != state.pdf_views.end() && it->second) {
+    [it->second savePDF];
+  }
+}
+
+void CleanWindow::PlatformPrintPdf(content::WebContents* wc) {
+  if (!g_window_map || !g_window_map->contains(this) || !wc) {
+    return;
+  }
+  MacWindowState& state = (*g_window_map)[this];
+  auto it = state.pdf_views.find(wc);
+  if (it != state.pdf_views.end() && it->second) {
+    [it->second printPDF];
+  }
+}
+
+void CleanWindow::PlatformSavePdfBytes(const std::string& filename,
+                                       const std::string& pdf_bytes) {
+  if (!g_window_map || !g_window_map->contains(this) || pdf_bytes.empty()) {
+    return;
+  }
+  NSWindow* window = (*g_window_map)[this].delegate.window;
+  if (!window) {
+    return;
+  }
+  NSData* data = [NSData dataWithBytes:pdf_bytes.data()
+                                length:pdf_bytes.size()];
+  [CleanPdfContainerView savePdfData:data
+                   suggestedFilename:base::SysUTF8ToNSString(filename)
+                           forWindow:window];
+}
+
+void CleanWindow::PlatformPrintPdfBytes(const std::string& filename,
+                                        const std::string& pdf_bytes) {
+  if (!g_window_map || !g_window_map->contains(this) || pdf_bytes.empty()) {
+    return;
+  }
+  NSWindow* window = (*g_window_map)[this].delegate.window;
+  if (!window) {
+    return;
+  }
+  NSData* data = [NSData dataWithBytes:pdf_bytes.data()
+                                length:pdf_bytes.size()];
+  [CleanPdfContainerView printPdfData:data
+                             jobTitle:base::SysUTF8ToNSString(filename)
+                            forWindow:window];
+}
+
 void CleanWindow::PlatformSetTabFullscreen(bool fullscreen) {
   if (!g_window_map || !g_window_map->contains(this)) {
     return;
@@ -2288,14 +2697,36 @@ bool CleanWindow::PlatformPreHandleKeyboardEvent(
   NSEventModifierFlags mods = ns_event.modifierFlags & kShortcutModMask;
   NSString* chars = [ns_event.charactersIgnoringModifiers lowercaseString];
 
-  // Exit HTML5/video fullscreen on Escape.
-  if (mods == 0 && ns_event.keyCode == 53 && IsTabFullscreen()) {
-    ExitTabFullscreen();
-    return true;
+  // Exit HTML5/video fullscreen or dismiss Find Bar on Escape.
+  if (mods == 0 && ns_event.keyCode == 53) {
+    if (IsTabFullscreen()) {
+      ExitTabFullscreen();
+      return true;
+    }
+    if (IsFindBarVisible()) {
+      HideFindBar();
+      return true;
+    }
   }
 
   // Intercept core browser shortcuts BEFORE web page JS can swallow them.
   if (mods == NSEventModifierFlagCommand) {
+    if ([chars isEqualToString:@"f"]) {
+      ShowFindBar();
+      return true;
+    }
+    if ([chars isEqualToString:@"g"]) {
+      FindNext();
+      return true;
+    }
+    if ([chars isEqualToString:@"s"] && IsActiveTabPdf()) {
+      SaveActivePdf();
+      return true;
+    }
+    if ([chars isEqualToString:@"p"]) {
+      PrintActivePdf();
+      return true;
+    }
     if (!ShouldHideToolbar() && [chars isEqualToString:@"l"]) {
       PlatformFocusURLBar();
       return true;
@@ -2358,6 +2789,10 @@ bool CleanWindow::PlatformPreHandleKeyboardEvent(
   }
 
   if (mods == (NSEventModifierFlagCommand | NSEventModifierFlagShift)) {
+    if ([chars isEqualToString:@"g"]) {
+      FindPrevious();
+      return true;
+    }
     if ([chars isEqualToString:@"n"]) {
       [NSApp sendAction:@selector(newIncognitoWindow:) to:nil from:nil];
       return true;
@@ -2561,16 +2996,32 @@ bool CleanWindow::PlatformHandleContextMenu(
 }
 
 bool CleanWindow::PlatformCloseWindow() {
-  if (!g_window_map || !g_window_map->contains(this)) {
-    return false;
+  if (g_window_map) {
+    auto it = g_window_map->find(this);
+    if (it != g_window_map->end() && it->second.delegate) {
+      [it->second.delegate detachAndCloseWindow];
+    }
   }
-  [(*g_window_map)[this].delegate.window performClose:nil];
-  return true;
+  // Always return false so CleanWindow::Close() deletes `this` synchronously
+  // even if a modal sheet was attached (never spinning on performClose:).
+  return false;
 }
 
 void CleanWindow::PlatformCleanUp() {
   if (g_window_map) {
-    g_window_map->erase(this);
+    auto it = g_window_map->find(this);
+    if (it != g_window_map->end()) {
+      for (auto& [wc, pdf_view] : it->second.pdf_views) {
+        if (pdf_view) {
+          [pdf_view removeFromSuperview];
+        }
+      }
+      it->second.pdf_views.clear();
+      if (it->second.delegate) {
+        [it->second.delegate detachAndCloseWindow];
+      }
+      g_window_map->erase(it);
+    }
   }
 }
 

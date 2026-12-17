@@ -101,6 +101,9 @@ NSMenu* BuildFileMenu() {
   [menu addItem:CreateMenuItem(@"Open Location…", @selector(focusAddressBar:),
                                @"l")];
   [menu addItem:[NSMenuItem separatorItem]];
+  [menu addItem:CreateMenuItem(@"Save as PDF…", @selector(saveDocument:), @"s")];
+  [menu addItem:CreateMenuItem(@"Print…", @selector(printDocument:), @"p")];
+  [menu addItem:[NSMenuItem separatorItem]];
   [menu addItem:CreateMenuItem(@"Close Tab", @selector(closeCurrentTab:),
                                @"w")];
   NSMenuItem* close_win =
@@ -120,6 +123,14 @@ NSMenu* BuildEditMenu() {
   [menu addItem:CreateMenuItem(@"Copy", @selector(copy:), @"c")];
   [menu addItem:CreateMenuItem(@"Paste", @selector(paste:), @"v")];
   [menu addItem:CreateMenuItem(@"Select All", @selector(selectAll:), @"a")];
+  [menu addItem:[NSMenuItem separatorItem]];
+  [menu addItem:CreateMenuItem(@"Find…", @selector(findInPage:), @"f")];
+  [menu addItem:CreateMenuItem(@"Find Next", @selector(findNext:), @"g")];
+  NSMenuItem* find_prev =
+      CreateMenuItem(@"Find Previous", @selector(findPrevious:), @"G");
+  find_prev.keyEquivalentModifierMask =
+      NSEventModifierFlagCommand | NSEventModifierFlagShift;
+  [menu addItem:find_prev];
   return menu;
 }
 
@@ -225,6 +236,7 @@ void CleanBrowserMainParts::PreCreateMainMessageLoop() {
                                             SIGTERM, 0,
                                             dispatch_get_main_queue());
     dispatch_source_set_event_handler(sigterm_source, ^{
+      dispatch_source_cancel(sigterm_source);
       [NSApplication.sharedApplication terminate:nil];
     });
     dispatch_resume(sigterm_source);

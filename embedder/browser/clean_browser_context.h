@@ -50,6 +50,8 @@ class CleanBrowserContext : public content::BrowserContext {
   base::FilePath path_;
   std::unique_ptr<SimpleFactoryKey> key_;
   std::unique_ptr<CleanPermissionManager> permission_manager_;
+  std::unique_ptr<content::PlatformNotificationService>
+      platform_notification_service_;
   std::unique_ptr<client_hints::InMemoryClientHintsControllerDelegate>
       client_hints_delegate_;
 };

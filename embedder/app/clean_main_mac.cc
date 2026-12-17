@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <libgen.h>
 #include <mach-o/dyld.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,6 +38,10 @@ int main(int argc, char* argv[]) {
   }
 
 #if defined(HELPER_EXECUTABLE)
+  // Restore default SIGTERM handling in child helpers so they do not inherit
+  // SIG_IGN from the browser process's dispatch_source signal handler.
+  signal(SIGTERM, SIG_DFL);
+
   sandbox::SeatbeltExecServer::CreateFromArgumentsResult seatbelt =
       sandbox::SeatbeltExecServer::CreateFromArguments(exec_path.get(), argc,
                                                        argv);

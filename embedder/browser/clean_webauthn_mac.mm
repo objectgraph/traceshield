@@ -28,6 +28,7 @@
 #include "device/fido/pin.h"
 #include "device/fido/public/fido_types.h"
 #include "device/fido/public/public_key_credential_user_entity.h"
+#include "traceshield/browser/clean_window.h"
 
 namespace {
 
@@ -108,16 +109,17 @@ std::string LoadOrCreateMetadataSecret(content::BrowserContext* context) {
 }
 
 NSWindow* HostWindowForRFH(content::RenderFrameHost* rfh) {
-  if (rfh) {
-    if (content::WebContents* wc =
-            content::WebContents::FromRenderFrameHost(rfh)) {
-      NSView* view = wc->GetNativeView().GetNativeNSView();
-      if (view && view.window) {
-        return view.window;
-      }
+  if (!rfh) {
+    return nil;
+  }
+  if (content::WebContents* wc =
+          content::WebContents::FromRenderFrameHost(rfh)) {
+    NSView* view = wc->GetNativeView().GetNativeNSView();
+    if (view && view.window) {
+      return view.window;
     }
   }
-  return NSApp.keyWindow ?: NSApp.mainWindow;
+  return nil;
 }
 
 network::mojom::NetworkContext* GetNetworkContextForRFH(
@@ -441,7 +443,15 @@ bool CleanWebAuthenticationDelegate::SupportsResidentKeys(
 
 bool CleanWebAuthenticationDelegate::IsFocused(
     content::WebContents* web_contents) {
-  return true;
+  if (!web_contents) {
+    return false;
+  }
+  CleanWindow* active = CleanWindow::ActiveWindow();
+  if (!active || active->web_contents() != web_contents) {
+    return false;
+  }
+  NSView* view = web_contents->GetNativeView().GetNativeNSView();
+  return view && view.window && view.window.isKeyWindow;
 }
 
 std::optional<content::WebAuthenticationDelegate::TouchIdAuthenticatorConfig>

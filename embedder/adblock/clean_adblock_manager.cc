@@ -43,6 +43,23 @@ std::string NormalizeHost(std::string_view host) {
   return base::ToLowerASCII(host);
 }
 
+// Never block, rewrite, or inject CSP onto Cloudflare Managed Challenge /
+// Turnstile infrastructure (filter lists include rules like
+// `/cdn-cgi/challenge-platform/h/*/beacon/*` and `/cdn-cgi/bm/cv/*` that cause
+// human verification pages to loop endlessly).
+bool IsCloudflareChallengeUrl(const GURL& url) {
+  if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS()) {
+    return false;
+  }
+  const std::string_view host = url.host();
+  if (base::EqualsCaseInsensitiveASCII(host, "challenges.cloudflare.com")) {
+    return true;
+  }
+  const std::string_view path = url.path();
+  return path.starts_with("/cdn-cgi/challenge-platform/") ||
+         path.starts_with("/cdn-cgi/bm/cv/");
+}
+
 }  // namespace
 
 // static
@@ -171,6 +188,10 @@ CleanAdblockManager::CheckResult CleanAdblockManager::CheckNetwork(
   if (!request_url.SchemeIsHTTPOrHTTPS() && !request_url.SchemeIsWSOrWSS()) {
     return out;
   }
+  if (IsCloudflareChallengeUrl(request_url) ||
+      IsCloudflareChallengeUrl(page_url)) {
+    return out;
+  }
   if (!IsActiveForUrl(page_url)) {
     return out;
   }
@@ -220,6 +241,10 @@ std::string CleanAdblockManager::GetCspDirectives(
     std::string_view method) {
   if (!engine_ || !request_url.is_valid() ||
       !request_url.SchemeIsHTTPOrHTTPS()) {
+    return {};
+  }
+  if (IsCloudflareChallengeUrl(request_url) ||
+      IsCloudflareChallengeUrl(page_url)) {
     return {};
   }
   if (!IsActiveForUrl(page_url)) {

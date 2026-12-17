@@ -54,6 +54,8 @@ static_library("traceshield_lib") {
     "browser/clean_content_browser_client.h",
     "browser/clean_media_mac.h",
     "browser/clean_media_mac.mm",
+    "browser/clean_pdf_view_mac.h",
+    "browser/clean_pdf_view_mac.mm",
     "browser/clean_permission_manager.cc",
     "browser/clean_permission_manager.h",
     "browser/clean_pinned_tabs.cc",
@@ -74,6 +76,8 @@ static_library("traceshield_lib") {
     "prebuilt/clean_adblock.h",
     "renderer/clean_content_renderer_client.cc",
     "renderer/clean_content_renderer_client.h",
+    "utility/clean_content_utility_client.cc",
+    "utility/clean_content_utility_client.h",
   ]
 
   defines = [
@@ -109,12 +113,21 @@ static_library("traceshield_lib") {
     "//components/keyed_service/core",
     "//components/os_crypt/async/browser",
     "//components/os_crypt/async/common",
+    "//components/printing/browser",
+    "//components/printing/browser/headless",
+    "//components/printing/browser/print_to_pdf",
+    "//components/printing/common:mojo_interfaces",
+    "//components/printing/renderer",
+    "//components/services/print_compositor",
+    "//components/services/print_compositor/public/mojom",
     "//content:content_resources",
     "//crypto",
     "//device/fido",
     "//mojo/public/cpp/bindings",
     "//net",
     "//net:net_resources",
+    "//printing",
+    "//printing/buildflags",
     "//sandbox/policy",
     "//services/network/public/cpp",
     "//services/network/public/mojom",
@@ -136,6 +149,7 @@ static_library("traceshield_lib") {
     "AppKit.framework",
     "Cocoa.framework",
     "CoreImage.framework",
+    "PDFKit.framework",
     "Security.framework",
   ]
 }
@@ -144,6 +158,8 @@ static_library("traceshield_lib") {
 # tracing UI, and all test resources.
 repack("pak") {
   sources = [
+    "$root_gen_dir/components/components_resources.pak",
+    "$root_gen_dir/components/strings/components_strings_en-US.pak",
     "$root_gen_dir/content/content_resources.pak",
     "$root_gen_dir/net/net_resources.pak",
     "$root_gen_dir/third_party/blink/public/resources/blink_resources.pak",
@@ -156,6 +172,8 @@ repack("pak") {
   ]
 
   deps = [
+    "//components/resources:components_resources",
+    "//components/strings",
     "//content:content_resources",
     "//net:net_resources",
     "//third_party/blink/public:resources",

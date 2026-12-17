@@ -13,6 +13,7 @@ namespace clean_engine {
 class CleanContentBrowserClient;
 class CleanContentClient;
 class CleanContentRendererClient;
+class CleanContentUtilityClient;
 
 class CleanMainDelegate : public content::ContentMainDelegate {
  public:
@@ -31,11 +32,13 @@ class CleanMainDelegate : public content::ContentMainDelegate {
   content::ContentClient* CreateContentClient() override;
   content::ContentBrowserClient* CreateContentBrowserClient() override;
   content::ContentRendererClient* CreateContentRendererClient() override;
+  content::ContentUtilityClient* CreateContentUtilityClient() override;
 
  private:
   std::unique_ptr<CleanContentClient> content_client_;
   std::unique_ptr<CleanContentBrowserClient> browser_client_;
   std::unique_ptr<CleanContentRendererClient> renderer_client_;
+  std::unique_ptr<CleanContentUtilityClient> utility_client_;
 };
 
 }  // namespace clean_engine

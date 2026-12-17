@@ -185,6 +185,14 @@ void CheckMacOSAudioPermission(std::unique_ptr<PendingMediaRequest> pending) {
                                  base::BindOnce(
                                      [](std::unique_ptr<PendingMediaRequest> p,
                                         bool ok) {
+                                       if (!p || !p->web_contents) {
+                                         FinishWithError(
+                                             std::move(p),
+                                             blink::mojom::
+                                                 MediaStreamRequestResult::
+                                                     INVALID_STATE);
+                                         return;
+                                       }
                                        if (!ok) {
                                          FinishWithError(
                                              std::move(p),
@@ -288,12 +296,31 @@ void ShowSitePermissionPrompt(std::unique_ptr<PendingMediaRequest> pending,
     alert.accessoryView = remember_box;
   }
 
+  // Only prompt on the NSWindow that actually hosts this visible tab; never
+  // fall back to NSApp.keyWindow (prevents background tabs or cross-profile
+  // tabs from spoofing a permission sheet onto another window).
   NSView* web_view = pending->web_contents->GetNativeView().GetNativeNSView();
-  NSWindow* host_window = web_view.window ?: NSApp.keyWindow ?: NSApp.mainWindow;
+  NSWindow* host_window = web_view ? web_view.window : nil;
+  if (!host_window) {
+    FinishWithError(std::move(pending),
+                    blink::mojom::MediaStreamRequestResult::PERMISSION_DENIED);
+    return;
+  }
 
   auto handle_response = [remember_box, ask_audio, ask_video](
                              std::unique_ptr<PendingMediaRequest> p,
                              NSModalResponse resp) {
+    // Ignore aborted/stopped sheets (e.g. window closed while prompt was open)
+    // and tabs that already closed so we never persist a spurious kDeny or
+    // resurrect an Incognito permission after ClearAll(true).
+    if (!p || !p->web_contents ||
+        (resp != NSAlertFirstButtonReturn &&
+         resp != NSAlertSecondButtonReturn)) {
+      FinishWithError(std::move(p),
+                      blink::mojom::MediaStreamRequestResult::INVALID_STATE);
+      return;
+    }
+
     const bool allow = (resp == NSAlertFirstButtonReturn);
     const bool persist =
         !p->off_the_record && remember_box &&
@@ -312,11 +339,9 @@ void ShowSitePermissionPrompt(std::unique_ptr<PendingMediaRequest> pending,
                          decision, p->off_the_record, persist);
     }
 
-    if (p->web_contents) {
-      if (CleanWindow* win =
-              CleanWindow::FromWebContents(p->web_contents.get())) {
-        win->OnSitePermissionsChanged();
-      }
+    if (CleanWindow* win =
+            CleanWindow::FromWebContents(p->web_contents.get())) {
+      win->OnSitePermissionsChanged();
     }
 
     if (!allow) {
@@ -328,16 +353,11 @@ void ShowSitePermissionPrompt(std::unique_ptr<PendingMediaRequest> pending,
     CheckMacOSAudioPermission(std::move(p));
   };
 
-  if (host_window) {
-    __block std::unique_ptr<PendingMediaRequest> held = std::move(pending);
-    [alert beginSheetModalForWindow:host_window
-                  completionHandler:^(NSModalResponse resp) {
-                    handle_response(std::move(held), resp);
-                  }];
-  } else {
-    NSModalResponse resp = [alert runModal];
-    handle_response(std::move(pending), resp);
-  }
+  __block std::unique_ptr<PendingMediaRequest> held = std::move(pending);
+  [alert beginSheetModalForWindow:host_window
+                completionHandler:^(NSModalResponse resp) {
+                  handle_response(std::move(held), resp);
+                }];
 }
 
 }  // namespace

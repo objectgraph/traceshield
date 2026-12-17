@@ -56,7 +56,9 @@ class CleanWindow : public content::WebContentsDelegate {
   ~CleanWindow() override;
 
   static void InitializePlatform();
+  static void RequestShutdown();
   static void Shutdown();
+  static void ShutdownPlatform();
   static void SetMainMessageLoopQuitClosure(base::OnceClosure quit_closure);
   static bool ShouldHideToolbar();
 
@@ -104,6 +106,24 @@ class CleanWindow : public content::WebContentsDelegate {
   void ZoomOut();
   void ResetZoom();
   void Close();
+  base::WeakPtr<CleanWindow> GetWeakPtr() { return weak_factory_.GetWeakPtr(); }
+
+  // In-page & in-PDF find (Cmd+F / Cmd+G / Cmd+Shift+G / Esc):
+  void ShowFindBar();
+  void HideFindBar();
+  void FindInPage(const std::u16string& query, bool forward, bool new_session);
+  void FindNext();
+  void FindPrevious();
+  bool IsFindBarVisible() const;
+
+  // Native macOS PDFKit integration:
+  void OnPdfDocumentLoaded(content::WebContents* target_contents,
+                           const GURL& url,
+                           const std::string& filename,
+                           std::string pdf_bytes);
+  bool IsActiveTabPdf() const;
+  void SaveActivePdf();
+  void PrintActivePdf();
 
   // HTML5 / tab fullscreen support:
   bool IsTabFullscreen() const { return fullscreen_web_contents_ != nullptr; }
@@ -220,6 +240,11 @@ class CleanWindow : public content::WebContentsDelegate {
                                content::Page& page);
   void OnTabDOMContentLoaded(content::WebContents* web_contents,
                              content::RenderFrameHost* render_frame_host);
+  void OnTabFindReply(content::WebContents* web_contents,
+                      int request_id,
+                      int number_of_matches,
+                      int active_match_ordinal,
+                      bool final_update);
   void OnTabFaviconURLUpdated(
       content::WebContents* web_contents,
       const std::vector<blink::mojom::FaviconURLPtr>& candidates);
@@ -237,6 +262,9 @@ class CleanWindow : public content::WebContentsDelegate {
 
   void UpdateNavigationControls();
   void SyncActiveTabUI();
+  void SyncActiveFindBarUI();
+  bool TryLoadLocalPdf(content::WebContents* wc, const GURL& url);
+  void ExportWebContentsToPdf(content::WebContents* wc, bool for_print);
   void ResetTabBlockedStats(TabEntry* tab);
 
   // Platform macOS hooks (implemented in clean_window_mac.mm):
@@ -258,6 +286,30 @@ class CleanWindow : public content::WebContentsDelegate {
   void PlatformEnableControl(NavControl control, bool enabled);
   void PlatformUpdateShieldUI();
   void PlatformUpdateBookmarksUI();
+  void PlatformUpdateFindBar(bool visible,
+                             const std::u16string& query,
+                             int active_ordinal,
+                             int match_count,
+                             bool has_query);
+  void PlatformFocusFindBar();
+  bool PlatformSetTabPdf(content::WebContents* web_contents,
+                         const std::string& filename,
+                         const std::string& pdf_bytes);
+  void PlatformClearTabPdf(content::WebContents* web_contents);
+  void PlatformFindInPdf(content::WebContents* web_contents,
+                         const std::u16string& query,
+                         bool forward,
+                         bool new_session,
+                         int* out_active,
+                         int* out_count);
+  void PlatformClearFindInPdf(content::WebContents* web_contents);
+  void PlatformZoomPdf(content::WebContents* web_contents, int delta);
+  void PlatformSavePdf(content::WebContents* web_contents);
+  void PlatformPrintPdf(content::WebContents* web_contents);
+  void PlatformSavePdfBytes(const std::string& filename,
+                            const std::string& pdf_bytes);
+  void PlatformPrintPdfBytes(const std::string& filename,
+                             const std::string& pdf_bytes);
   void PlatformSetTabFullscreen(bool fullscreen);
   void PlatformActivate(content::WebContents* contents);
   void PlatformPositionNearWindow(CleanWindow* reference_window);

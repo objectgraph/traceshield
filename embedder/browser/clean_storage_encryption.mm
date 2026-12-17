@@ -8,12 +8,14 @@
 #include <utility>
 #include <vector>
 
+#include "base/check.h"
 #include "base/command_line.h"
 #include "base/containers/span.h"
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
 #include "base/logging.h"
 #include "base/strings/strcat.h"
+#include "base/types/expected.h"
 #include "components/os_crypt/async/browser/key_provider.h"
 #include "components/os_crypt/async/browser/os_crypt_async.h"
 #include "components/os_crypt/async/common/algorithm.mojom.h"
@@ -36,7 +38,8 @@ NSString* const kKeychainService = @"com.traceshield.storage.v1";
 NSString* const kKeychainAccount = @"MasterKey";
 NSString* const kKeychainLabel = @"TraceShield Safe Storage";
 
-std::optional<std::vector<uint8_t>> LoadOrCreateMacKeychainKey() {
+base::expected<std::vector<uint8_t>, os_crypt_async::KeyProvider::KeyError>
+LoadOrCreateMacKeychainKey() {
   @autoreleasepool {
     NSDictionary* query = @{
       (__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
@@ -46,28 +49,39 @@ std::optional<std::vector<uint8_t>> LoadOrCreateMacKeychainKey() {
       (__bridge id)kSecMatchLimit : (__bridge id)kSecMatchLimitOne,
     };
 
-    CFTypeRef result = nullptr;
-    OSStatus status =
-        SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
-    if (status == errSecSuccess && result != nullptr) {
-      NSData* data = (__bridge_transfer NSData*)result;
-      if (data.length == kAes256KeySize) {
-        std::vector<uint8_t> out(kAes256KeySize);
-        [data getBytes:out.data() length:kAes256KeySize];
-        return out;
+    auto lookup_existing = [&]()
+        -> base::expected<std::vector<uint8_t>,
+                          os_crypt_async::KeyProvider::KeyError> {
+      CFTypeRef result = nullptr;
+      OSStatus status =
+          SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+      if (status == errSecSuccess && result != nullptr) {
+        NSData* data = (__bridge_transfer NSData*)result;
+        if (data.length == kAes256KeySize) {
+          std::vector<uint8_t> out(kAes256KeySize);
+          [data getBytes:out.data() length:kAes256KeySize];
+          return out;
+        }
+        LOG(ERROR) << "TraceShield Keychain master key had unexpected size ("
+                   << data.length << "); refusing to overwrite.";
+        return base::unexpected(
+            os_crypt_async::KeyProvider::KeyError::kTemporarilyUnavailable);
       }
-      LOG(WARNING) << "TraceShield Keychain master key had unexpected size ("
-                   << data.length << "); regenerating.";
-      NSDictionary* del_query = @{
-        (__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
-        (__bridge id)kSecAttrService : kKeychainService,
-        (__bridge id)kSecAttrAccount : kKeychainAccount,
-      };
-      SecItemDelete((__bridge CFDictionaryRef)del_query);
-    } else if (status != errSecItemNotFound) {
+      if (status == errSecItemNotFound) {
+        return std::vector<uint8_t>{};
+      }
       LOG(WARNING) << "TraceShield Keychain lookup failed (OSStatus=" << status
-                   << "); falling back to ephemeral session encryption key.";
-      return std::nullopt;
+                   << "); reporting key temporarily unavailable.";
+      return base::unexpected(
+          os_crypt_async::KeyProvider::KeyError::kTemporarilyUnavailable);
+    };
+
+    auto existing = lookup_existing();
+    if (!existing.has_value()) {
+      return existing;
+    }
+    if (!existing->empty()) {
+      return existing;
     }
 
     std::vector<uint8_t> new_key = crypto::RandBytesAsVector(kAes256KeySize);
@@ -84,11 +98,20 @@ std::optional<std::vector<uint8_t>> LoadOrCreateMacKeychainKey() {
     };
     OSStatus add_status =
         SecItemAdd((__bridge CFDictionaryRef)add_attrs, nullptr);
+    if (add_status == errSecDuplicateItem) {
+      // Another instance created the master key concurrently; re-read it.
+      auto retry = lookup_existing();
+      if (retry.has_value() && !retry->empty()) {
+        return retry;
+      }
+      return base::unexpected(
+          os_crypt_async::KeyProvider::KeyError::kTemporarilyUnavailable);
+    }
     if (add_status != errSecSuccess) {
       LOG(WARNING) << "TraceShield Keychain store failed (OSStatus="
-                   << add_status
-                   << "); using ephemeral session encryption key.";
-      return std::nullopt;
+                   << add_status << "); reporting key temporarily unavailable.";
+      return base::unexpected(
+          os_crypt_async::KeyProvider::KeyError::kTemporarilyUnavailable);
     }
 
     LOG(INFO) << "TraceShield created new AES-256-GCM master key in macOS "
@@ -104,21 +127,28 @@ class CleanKeychainKeyProvider final : public os_crypt_async::KeyProvider {
   ~CleanKeychainKeyProvider() override = default;
 
   void GetKey(KeyCallback callback) override {
-    std::vector<uint8_t> key_bytes;
     if (use_ephemeral_) {
-      key_bytes = crypto::RandBytesAsVector(kAes256KeySize);
+      std::vector<uint8_t> key_bytes =
+          crypto::RandBytesAsVector(kAes256KeySize);
       LOG(INFO) << "TraceShield storage encryption active (AES-256-GCM, "
                    "ephemeral key)";
-    } else if (auto stored = LoadOrCreateMacKeychainKey(); stored.has_value()) {
-      key_bytes = std::move(*stored);
-      LOG(INFO) << "TraceShield storage encryption active (AES-256-GCM, "
-                   "macOS Keychain)";
-    } else {
-      key_bytes = crypto::RandBytesAsVector(kAes256KeySize);
+      os_crypt_async::Encryptor::Key key(
+          key_bytes, os_crypt_async::mojom::Algorithm::kAES256GCM);
+      std::move(callback).Run(kKeyProviderTag, std::move(key));
+      return;
     }
 
+    auto stored = LoadOrCreateMacKeychainKey();
+    if (!stored.has_value()) {
+      std::move(callback).Run(kKeyProviderTag,
+                              base::unexpected(stored.error()));
+      return;
+    }
+
+    LOG(INFO) << "TraceShield storage encryption active (AES-256-GCM, "
+                 "macOS Keychain)";
     os_crypt_async::Encryptor::Key key(
-        key_bytes, os_crypt_async::mojom::Algorithm::kAES256GCM);
+        *stored, os_crypt_async::mojom::Algorithm::kAES256GCM);
     std::move(callback).Run(kKeyProviderTag, std::move(key));
   }
 
@@ -182,6 +212,13 @@ void CleanStorageEncryption::GetEncryptedCacheEncryptionKey(
 void CleanStorageEncryption::OnEncryptorReadyForCache(
     GetEncryptedCacheEncryptionKeyCallback callback,
     scoped_refptr<os_crypt_async::Encryptor> encryptor) {
+  if (!encryptor || !encryptor->IsEncryptionAvailable()) {
+    LOG(WARNING) << "HTTP cache encryption key unavailable (Keychain locked or "
+                    "unavailable); preserving existing cache_key.enc.";
+    std::move(callback).Run({}, std::move(encryptor));
+    return;
+  }
+
   if (!cache_key_loaded_from_disk_) {
     cache_key_loaded_from_disk_ = true;
     std::string raw;
@@ -204,6 +241,11 @@ void CleanStorageEncryption::OnEncryptorReadyForCache(
           base::WriteFile(cache_key_path_, encrypted_cache_key_);
         }
       }
+    } else if (flags.temporarily_unavailable) {
+      LOG(WARNING) << "Existing encrypted cache key temporarily unavailable; "
+                      "preserving cache_key.enc.";
+      std::move(callback).Run({}, std::move(encryptor));
+      return;
     } else {
       LOG(WARNING) << "Existing encrypted cache key could not be decrypted; "
                       "generating a fresh cache key.";
@@ -232,12 +274,16 @@ void CleanStorageEncryption::MigrateLegacyPlaintextCookies(
     const base::FilePath& base_path) {
   // Obtain the encryptor synchronously (CleanKeychainKeyProvider runs inline).
   scoped_refptr<os_crypt_async::Encryptor> encryptor;
+  bool callback_invoked = false;
   os_crypt_async_->GetInstance(base::BindOnce(
-      [](scoped_refptr<os_crypt_async::Encryptor>* out,
+      [](scoped_refptr<os_crypt_async::Encryptor>* out, bool* invoked,
          scoped_refptr<os_crypt_async::Encryptor> inst) {
         *out = std::move(inst);
+        *invoked = true;
       },
-      &encryptor));
+      &encryptor, &callback_invoked));
+  CHECK(callback_invoked)
+      << "CleanKeychainKeyProvider must complete synchronously";
   if (!encryptor || !encryptor->IsEncryptionAvailable()) {
     LOG(WARNING) << "Skipping legacy cookie migration: encryptor unavailable.";
     return;
@@ -255,7 +301,8 @@ void CleanStorageEncryption::MigrateLegacyPlaintextCookies(
       continue;
     }
 
-    sql::Database db(sql::DatabaseOptions(), sql::Database::Tag("Cookie"));
+    sql::Database db(sql::DatabaseOptions().set_exclusive_locking(false),
+                     sql::Database::Tag("Cookie"));
     if (!db.Open(db_path)) {
       LOG(WARNING) << "Could not open Cookies DB for migration: "
                    << db_path.value();
@@ -275,6 +322,12 @@ void CleanStorageEncryption::MigrateLegacyPlaintextCookies(
       continue;
     }
     count_stmt.Clear();
+
+    sql::Transaction tx(&db);
+    if (!tx.Begin()) {
+      LOG(WARNING) << "Could not begin transaction for cookie migration.";
+      continue;
+    }
 
     struct PendingRow {
       int64_t rowid;
@@ -309,12 +362,6 @@ void CleanStorageEncryption::MigrateLegacyPlaintextCookies(
     }
 
     if (updates.empty()) {
-      continue;
-    }
-
-    sql::Transaction tx(&db);
-    if (!tx.Begin()) {
-      LOG(WARNING) << "Could not begin transaction for cookie migration.";
       continue;
     }
 

@@ -7,14 +7,21 @@
 
 #include "base/check.h"
 #include "base/command_line.h"
+#include "base/files/file_path.h"
+#include "base/files/file_util.h"
 #include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
 #include "base/logging.h"
+#include "base/memory/ref_counted_memory.h"
 #include "base/no_destructor.h"
 #include "base/run_loop.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/values.h"
+#include "components/printing/browser/headless/headless_print_manager.h"
+#include "components/printing/browser/print_manager_utils.h"
+#include "components/printing/browser/print_to_pdf/pdf_print_result.h"
+#include "components/printing/browser/print_to_pdf/pdf_print_utils.h"
 #include "mojo/public/cpp/bindings/associated_remote.h"
 #include "third_party/blink/public/common/associated_interfaces/associated_interface_provider.h"
 #include "traceshield/adblock/clean_adblock_manager.h"
@@ -40,12 +47,16 @@
 #include "content/public/browser/site_instance.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
+#include "content/public/common/stop_find_action.h"
 #include "content/public/common/url_constants.h"
+#include "net/base/filename_util.h"
 #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
+#include "net/http/http_response_headers.h"
 #include "third_party/blink/public/common/page/page_zoom.h"
 #include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
 #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
 #include "third_party/blink/public/mojom/favicon/favicon_url.mojom.h"
+#include "third_party/blink/public/mojom/frame/find_in_page.mojom.h"
 #include "third_party/blink/public/mojom/peerconnection/webrtc_ip_handling_policy.mojom-shared.h"
 #include "ui/base/page_transition_types.h"
 #include "ui/base/window_open_disposition.h"
@@ -60,6 +71,8 @@ constexpr size_t kMaxBlockedEntriesPerPage = 60;
 
 base::OnceClosure* g_quit_closure = nullptr;
 std::vector<raw_ptr<CleanWindow>>* g_windows = nullptr;
+bool g_shutdown_requested = false;
+bool g_shutdown_completed = false;
 
 bool IsBlockedScheme(const GURL& url) {
   return url.SchemeIs("devtools") || url.SchemeIs("chrome-devtools") ||
@@ -166,33 +179,42 @@ class CleanWindow::TabObserver : public content::WebContentsObserver {
     if (handle->IsSameDocument()) {
       return;
     }
-    const GURL& nav_url = handle->GetURL();
-    if (!nav_url.is_valid() || !nav_url.SchemeIsHTTPOrHTTPS()) {
-      return;
-    }
     content::RenderFrameHost* rfh = handle->GetRenderFrameHost();
     if (!rfh) {
       return;
     }
 
-    // Respect per-site Shield pause on the top-level document for both main
-    // frames and subframes.
-    GURL top_url = handle->IsInPrimaryMainFrame()
-                       ? nav_url
-                       : web_contents()->GetLastCommittedURL();
-    if (!top_url.is_valid()) {
-      top_url = nav_url;
-    }
-
+    const GURL& nav_url = handle->GetURL();
     CleanAdblockManager::CosmeticResources res;
-    if (CleanAdblockManager::Get()->IsActiveForUrl(top_url)) {
-      res = CleanAdblockManager::Get()->GetCosmeticResources(nav_url);
+    std::string target_spec;
+    if (!handle->IsErrorPage() && nav_url.is_valid() &&
+        nav_url.SchemeIsHTTPOrHTTPS()) {
+      target_spec = nav_url.spec();
+      // Respect per-site Shield pause on the top-level document for both main
+      // frames and subframes.
+      GURL top_url = handle->IsInPrimaryMainFrame()
+                         ? nav_url
+                         : rfh->GetOutermostMainFrame()->GetLastCommittedURL();
+      if (!top_url.is_valid()) {
+        top_url = nav_url;
+      }
+      // A Cloudflare interstitial uses the requested site's URL. Its DOM
+      // must not receive the site's CSS, scriptlets or procedural filters.
+      // Send empty resources for this commit only, leaving network rules on.
+      const auto* headers = handle->GetResponseHeaders();
+      const bool is_challenge =
+          (headers && headers->HasHeaderValue("cf-mitigated", "challenge")) ||
+          (nav_url.SchemeIs("https") &&
+           nav_url.host() == "challenges.cloudflare.com");
+      if (!is_challenge && CleanAdblockManager::Get()->IsActiveForUrl(top_url)) {
+        res = CleanAdblockManager::Get()->GetCosmeticResources(nav_url);
+      }
     }
 
     mojo::AssociatedRemote<mojom::CleanAdblockRenderer> renderer;
     rfh->GetRemoteAssociatedInterfaces()->GetInterface(&renderer);
-    renderer->SetPageResources(nav_url.spec(), res.hide_css,
-                               res.injected_script, res.procedural_json);
+    renderer->SetPageResources(target_spec, res.hide_css, res.injected_script,
+                               res.procedural_json);
   }
 
   void DidFinishNavigation(content::NavigationHandle* handle) override {
@@ -228,6 +250,15 @@ class CleanWindow::TabObserver : public content::WebContentsObserver {
     owner_->OnTabDOMContentLoaded(web_contents(), render_frame_host);
   }
 
+  void DidReceiveFindReply(int request_id,
+                           int number_of_matches,
+                           const gfx::Rect& selection_rect,
+                           int active_match_ordinal,
+                           bool final_update) override {
+    owner_->OnTabFindReply(web_contents(), request_id, number_of_matches,
+                           active_match_ordinal, final_update);
+  }
+
   void DidUpdateFaviconURL(
       content::RenderFrameHost* render_frame_host,
       const std::vector<blink::mojom::FaviconURLPtr>& candidates,
@@ -257,6 +288,20 @@ struct CleanWindow::TabEntry {
   std::string last_favicon_host;
   GURL favicon_url;
   SkBitmap favicon;
+
+  // Per-tab find bar state:
+  bool find_bar_visible = false;
+  std::u16string find_query;
+  int find_request_id = 0;
+  int find_match_count = 0;
+  int find_active_ordinal = 0;
+  bool find_final_update = false;
+
+  // Per-tab native macOS PDFKit state (kept strictly in memory for Incognito):
+  GURL pdf_url;
+  std::string pdf_filename;
+  std::string pdf_bytes;
+  bool has_pdf() const { return !pdf_bytes.empty(); }
 };
 
 CleanWindow::CleanWindow(content::BrowserContext* browser_context)
@@ -269,6 +314,7 @@ CleanWindow::CleanWindow(content::BrowserContext* browser_context)
 
 CleanWindow::~CleanWindow() {
   const bool was_incognito = is_incognito();
+  fullscreen_web_contents_ = nullptr;
   for (auto& tab : tabs_) {
     if (tab && tab->web_contents) {
       PlatformDetachTabView(tab->web_contents.get());
@@ -308,11 +354,36 @@ void CleanWindow::InitializePlatform() {
 }
 
 // static
-void CleanWindow::Shutdown() {
-  while (!windows().empty()) {
-    windows().back()->Close();
+void CleanWindow::RequestShutdown() {
+  if (g_shutdown_requested) {
+    return;
   }
-  PlatformShutdown();
+  g_shutdown_requested = true;
+
+  // Snapshot open windows via WeakPtr so closing each window (which mutates
+  // g_windows) can never infinite-loop or dereference an already-freed window.
+  std::vector<base::WeakPtr<CleanWindow>> snapshot;
+  for (CleanWindow* win : windows()) {
+    if (win) {
+      snapshot.push_back(win->GetWeakPtr());
+    }
+  }
+  for (const base::WeakPtr<CleanWindow>& win : snapshot) {
+    if (win) {
+      win->Close();
+    }
+  }
+  RunQuitClosure();
+}
+
+// static
+void CleanWindow::Shutdown() {
+  if (g_shutdown_completed) {
+    return;
+  }
+  g_shutdown_completed = true;
+
+  RequestShutdown();
 
   for (auto it = content::RenderProcessHost::AllHostsIterator(); !it.IsAtEnd();
        it.Advance()) {
@@ -320,6 +391,11 @@ void CleanWindow::Shutdown() {
   }
   RunQuitClosure();
   base::RunLoop().RunUntilIdle();
+}
+
+// static
+void CleanWindow::ShutdownPlatform() {
+  PlatformShutdown();
 }
 
 // static
@@ -400,8 +476,13 @@ content::WebContents* CleanWindow::AddTabFromWebContents(
     std::unique_ptr<content::WebContents> web_contents,
     bool select) {
   web_contents->SetDelegate(this);
+  headless::HeadlessPrintManager::CreateForWebContents(web_contents.get());
+  printing::CreateCompositeClientIfNeeded(
+      web_contents.get(), CleanContentBrowserClient::Get()->GetUserAgent());
   auto* renderer_prefs = web_contents->GetMutableRendererPrefs();
   content::UpdateFontRendererPreferencesFromSystemSettings(renderer_prefs);
+  renderer_prefs->accept_languages =
+      CleanContentBrowserClient::Get()->GetAcceptLangs(web_contents->GetBrowserContext());
   // Keep local/LAN/secondary interfaces hidden from WebRTC fingerprinting
   // while still letting voice & video calls (Teams, Zoom, Meet) use UDP.
   renderer_prefs->webrtc_ip_handling_policy =
@@ -439,6 +520,9 @@ content::WebContents* CleanWindow::AddTab(
       content::WebContents::Create(create_params);
   content::WebContents* raw_wc = AddTabFromWebContents(std::move(wc), select);
   if (url.is_valid() && !IsBlockedScheme(url)) {
+    if (TryLoadLocalPdf(raw_wc, url)) {
+      return raw_wc;
+    }
     content::NavigationController::LoadURLParams params(url);
     params.transition_type = ui::PageTransitionFromInt(
         ui::PAGE_TRANSITION_TYPED | ui::PAGE_TRANSITION_FROM_ADDRESS_BAR);
@@ -632,11 +716,18 @@ void CleanWindow::AttachTabEntry(std::unique_ptr<TabEntry> entry, bool select) {
   entry->observer = std::make_unique<TabObserver>(this, raw_wc);
   entry->is_pinned = false;
 
+  const bool has_pdf = entry->has_pdf();
+  const std::string pdf_filename = entry->pdf_filename;
+  const std::string pdf_bytes = entry->pdf_bytes;
+
   const size_t new_index = tabs_.size();
   tabs_.push_back(std::move(entry));
 
   const bool should_show = select || tabs_.size() == 1;
   PlatformAttachTabView(raw_wc, should_show);
+  if (has_pdf) {
+    PlatformSetTabPdf(raw_wc, pdf_filename, pdf_bytes);
+  }
   if (should_show) {
     SelectTab(new_index);
   } else {
@@ -814,13 +905,57 @@ void CleanWindow::SyncActiveTabUI() {
   UpdateNavigationControls();
   PlatformUpdateShieldUI();
   PlatformUpdateBookmarksUI();
+  SyncActiveFindBarUI();
   PlatformUpdateTabStrip();
+}
+
+void CleanWindow::SyncActiveFindBarUI() {
+  TabEntry* tab = ActiveTab();
+  if (!tab) {
+    PlatformUpdateFindBar(false, std::u16string(), 0, 0, false);
+    return;
+  }
+  PlatformUpdateFindBar(tab->find_bar_visible, tab->find_query,
+                        tab->find_active_ordinal, tab->find_match_count,
+                        !tab->find_query.empty());
+}
+
+bool CleanWindow::TryLoadLocalPdf(content::WebContents* wc, const GURL& url) {
+  if (!wc || !url.is_valid() || !url.SchemeIsFile()) {
+    return false;
+  }
+  base::FilePath file_path;
+  if (!net::FileURLToFilePath(url, &file_path)) {
+    return false;
+  }
+  if (!base::EqualsCaseInsensitiveASCII(file_path.Extension(), ".pdf")) {
+    return false;
+  }
+  constexpr size_t kMaxLocalPdfBytes = 256u * 1024u * 1024u;
+  std::string bytes;
+  if (!base::ReadFileToStringWithMaxSize(file_path, &bytes,
+                                         kMaxLocalPdfBytes) ||
+      bytes.empty()) {
+    return false;
+  }
+  OnPdfDocumentLoaded(wc, url, file_path.BaseName().value(), std::move(bytes));
+  return true;
 }
 
 void CleanWindow::LoadURL(const GURL& url) {
   content::WebContents* wc = web_contents();
   if (!wc || !url.is_valid() || IsBlockedScheme(url)) {
     return;
+  }
+  if (TryLoadLocalPdf(wc, url)) {
+    return;
+  }
+  if (TabEntry* tab = ActiveTab(); tab && tab->has_pdf()) {
+    tab->pdf_url = GURL();
+    tab->pdf_filename.clear();
+    tab->pdf_bytes.clear();
+    PlatformClearTabPdf(wc);
+    PlatformSetTabViewVisible(wc, true);
   }
   PlatformFocusWebContents(wc);
   content::NavigationController::LoadURLParams params(url);
@@ -855,16 +990,28 @@ void CleanWindow::GoBackOrForward(int offset) {
 }
 
 void CleanWindow::Reload() {
-  if (content::WebContents* wc = web_contents()) {
-    wc->GetController().Reload(content::ReloadType::NORMAL, false);
-    wc->Focus();
+  TabEntry* tab = ActiveTab();
+  if (tab && tab->web_contents) {
+    if (tab->has_pdf() && tab->pdf_url.SchemeIsFile()) {
+      TryLoadLocalPdf(tab->web_contents.get(), tab->pdf_url);
+      return;
+    }
+    tab->web_contents->GetController().Reload(content::ReloadType::NORMAL,
+                                              false);
+    tab->web_contents->Focus();
   }
 }
 
 void CleanWindow::ReloadBypassingCache() {
-  if (content::WebContents* wc = web_contents()) {
-    wc->GetController().Reload(content::ReloadType::BYPASSING_CACHE, false);
-    wc->Focus();
+  TabEntry* tab = ActiveTab();
+  if (tab && tab->web_contents) {
+    if (tab->has_pdf() && tab->pdf_url.SchemeIsFile()) {
+      TryLoadLocalPdf(tab->web_contents.get(), tab->pdf_url);
+      return;
+    }
+    tab->web_contents->GetController().Reload(
+        content::ReloadType::BYPASSING_CACHE, false);
+    tab->web_contents->Focus();
   }
 }
 
@@ -876,24 +1023,326 @@ void CleanWindow::Stop() {
 }
 
 void CleanWindow::ZoomIn() {
-  if (content::WebContents* wc = web_contents()) {
-    double level = content::HostZoomMap::GetZoomLevel(wc);
-    double next = std::min(level + 0.5, blink::ZoomFactorToZoomLevel(3.0));
-    content::HostZoomMap::SetZoomLevel(wc, next);
+  TabEntry* tab = ActiveTab();
+  if (!tab || !tab->web_contents) {
+    return;
   }
+  if (tab->has_pdf()) {
+    PlatformZoomPdf(tab->web_contents.get(), +1);
+    return;
+  }
+  double level = content::HostZoomMap::GetZoomLevel(tab->web_contents.get());
+  double next = std::min(level + 0.5, blink::ZoomFactorToZoomLevel(3.0));
+  content::HostZoomMap::SetZoomLevel(tab->web_contents.get(), next);
 }
 
 void CleanWindow::ZoomOut() {
-  if (content::WebContents* wc = web_contents()) {
-    double level = content::HostZoomMap::GetZoomLevel(wc);
-    double next = std::max(level - 0.5, blink::ZoomFactorToZoomLevel(0.5));
-    content::HostZoomMap::SetZoomLevel(wc, next);
+  TabEntry* tab = ActiveTab();
+  if (!tab || !tab->web_contents) {
+    return;
   }
+  if (tab->has_pdf()) {
+    PlatformZoomPdf(tab->web_contents.get(), -1);
+    return;
+  }
+  double level = content::HostZoomMap::GetZoomLevel(tab->web_contents.get());
+  double next = std::max(level - 0.5, blink::ZoomFactorToZoomLevel(0.5));
+  content::HostZoomMap::SetZoomLevel(tab->web_contents.get(), next);
 }
 
 void CleanWindow::ResetZoom() {
-  if (content::WebContents* wc = web_contents()) {
-    content::HostZoomMap::SetZoomLevel(wc, 0.0);
+  TabEntry* tab = ActiveTab();
+  if (!tab || !tab->web_contents) {
+    return;
+  }
+  if (tab->has_pdf()) {
+    PlatformZoomPdf(tab->web_contents.get(), 0);
+    return;
+  }
+  content::HostZoomMap::SetZoomLevel(tab->web_contents.get(), 0.0);
+}
+
+void CleanWindow::ShowFindBar() {
+  TabEntry* tab = ActiveTab();
+  if (!tab || !tab->web_contents) {
+    return;
+  }
+  tab->find_bar_visible = true;
+  SyncActiveFindBarUI();
+  PlatformFocusFindBar();
+}
+
+void CleanWindow::HideFindBar() {
+  TabEntry* tab = ActiveTab();
+  if (!tab || !tab->web_contents) {
+    return;
+  }
+  tab->find_bar_visible = false;
+  tab->find_match_count = 0;
+  tab->find_active_ordinal = 0;
+  tab->find_final_update = false;
+  if (tab->has_pdf()) {
+    PlatformClearFindInPdf(tab->web_contents.get());
+  } else {
+    tab->web_contents->StopFinding(content::STOP_FIND_ACTION_CLEAR_SELECTION);
+  }
+  SyncActiveFindBarUI();
+  PlatformFocusWebContents(tab->web_contents.get());
+}
+
+void CleanWindow::FindInPage(const std::u16string& query,
+                             bool forward,
+                             bool new_session) {
+  TabEntry* tab = ActiveTab();
+  if (!tab || !tab->web_contents) {
+    return;
+  }
+  tab->find_bar_visible = true;
+  const bool query_changed = (query != tab->find_query);
+  tab->find_query = query;
+
+  if (query.empty()) {
+    tab->find_match_count = 0;
+    tab->find_active_ordinal = 0;
+    tab->find_final_update = false;
+    if (tab->has_pdf()) {
+      PlatformClearFindInPdf(tab->web_contents.get());
+    } else {
+      tab->web_contents->StopFinding(content::STOP_FIND_ACTION_CLEAR_SELECTION);
+    }
+    SyncActiveFindBarUI();
+    return;
+  }
+
+  if (tab->has_pdf()) {
+    int active = 0;
+    int count = 0;
+    PlatformFindInPdf(tab->web_contents.get(), query, forward,
+                      new_session || query_changed, &active, &count);
+    tab->find_active_ordinal = active;
+    tab->find_match_count = count;
+    tab->find_final_update = true;
+    SyncActiveFindBarUI();
+    return;
+  }
+
+  auto options = blink::mojom::FindOptions::New();
+  options->forward = forward;
+  options->match_case = false;
+  options->new_session = new_session || query_changed ||
+                         (tab->find_request_id == 0);
+  options->find_match = true;
+  tab->find_final_update = false;
+  tab->web_contents->Find(
+      query, std::move(options), /*skip_delay=*/true,
+      [tab](int request_id) { tab->find_request_id = request_id; });
+  SyncActiveFindBarUI();
+}
+
+void CleanWindow::FindNext() {
+  TabEntry* tab = ActiveTab();
+  if (!tab) {
+    return;
+  }
+  if (!tab->find_bar_visible || tab->find_query.empty()) {
+    ShowFindBar();
+    return;
+  }
+  FindInPage(tab->find_query, /*forward=*/true, /*new_session=*/false);
+}
+
+void CleanWindow::FindPrevious() {
+  TabEntry* tab = ActiveTab();
+  if (!tab) {
+    return;
+  }
+  if (!tab->find_bar_visible || tab->find_query.empty()) {
+    ShowFindBar();
+    return;
+  }
+  FindInPage(tab->find_query, /*forward=*/false, /*new_session=*/false);
+}
+
+bool CleanWindow::IsFindBarVisible() const {
+  TabEntry* tab = ActiveTab();
+  return tab && tab->find_bar_visible;
+}
+
+void CleanWindow::OnTabFindReply(content::WebContents* source,
+                                 int request_id,
+                                 int number_of_matches,
+                                 int active_match_ordinal,
+                                 bool final_update) {
+  TabEntry* tab = FindTab(source);
+  if (!tab || request_id != tab->find_request_id) {
+    return;
+  }
+  if (number_of_matches >= 0) {
+    tab->find_match_count = number_of_matches;
+  }
+  if (active_match_ordinal >= 0) {
+    tab->find_active_ordinal = active_match_ordinal;
+  }
+  if (tab->find_match_count == 0) {
+    tab->find_active_ordinal = 0;
+  }
+  tab->find_final_update = final_update;
+  if (tab == ActiveTab()) {
+    SyncActiveFindBarUI();
+  }
+}
+
+void CleanWindow::OnPdfDocumentLoaded(content::WebContents* target_contents,
+                                      const GURL& url,
+                                      const std::string& filename,
+                                      std::string pdf_bytes) {
+  TabEntry* tab = FindTab(target_contents);
+  if (!tab || !tab->web_contents || pdf_bytes.empty()) {
+    return;
+  }
+  // Ignore stale async PDF downloads ONLY if the tab is idle on a different
+  // page. While the synthetic placeholder HTML is still committing (including
+  // after redirects or cross-site link clicks), GetVisibleURL() can still
+  // reflect the referring or pre-redirect URL.
+  const GURL current_url = target_contents->GetVisibleURL();
+  if (!url.SchemeIsFile() && !target_contents->IsLoading() &&
+      current_url.is_valid() && current_url != url) {
+    return;
+  }
+
+  if (!PlatformSetTabPdf(target_contents, filename, pdf_bytes)) {
+    return;
+  }
+
+  tab->pdf_url = url;
+  tab->pdf_filename = filename;
+  tab->pdf_bytes = std::move(pdf_bytes);
+  tab->title = base::UTF8ToUTF16(filename.empty() ? "PDF Document" : filename);
+
+  if (tab == ActiveTab()) {
+    PlatformSetURL(url);
+    PlatformSetTitle(tab->title);
+    PlatformSetTabViewVisible(target_contents, true);
+    UpdateNavigationControls();
+    PlatformUpdateBookmarksUI();
+    SyncActiveFindBarUI();
+  }
+  PlatformUpdateTabStrip();
+}
+
+bool CleanWindow::IsActiveTabPdf() const {
+  TabEntry* tab = ActiveTab();
+  return tab && tab->has_pdf();
+}
+
+void CleanWindow::ExportWebContentsToPdf(content::WebContents* wc,
+                                         bool for_print) {
+  if (!wc) {
+    return;
+  }
+  content::RenderFrameHost* rfh = wc->GetPrimaryMainFrame();
+  if (!rfh || !rfh->IsRenderFrameLive()) {
+    return;
+  }
+  auto* print_manager = headless::HeadlessPrintManager::FromWebContents(wc);
+  if (!print_manager) {
+    headless::HeadlessPrintManager::CreateForWebContents(wc);
+    print_manager = headless::HeadlessPrintManager::FromWebContents(wc);
+  }
+  if (!print_manager) {
+    return;
+  }
+
+  std::string suggested_name;
+  std::u16string page_title = wc->GetTitle();
+  if (!page_title.empty()) {
+    suggested_name = base::UTF16ToUTF8(page_title);
+  }
+  if (suggested_name.empty()) {
+    GURL url = wc->GetVisibleURL();
+    if (url.is_valid() && !url.host().empty()) {
+      suggested_name = std::string(url.host());
+    } else {
+      suggested_name = "page";
+    }
+  }
+  if (!base::EndsWith(suggested_name, ".pdf",
+                      base::CompareCase::INSENSITIVE_ASCII)) {
+    suggested_name += ".pdf";
+  }
+
+  auto params_or_err = print_to_pdf::GetPrintPagesParams(
+      rfh->GetLastCommittedURL(),
+      /*landscape=*/false,
+      /*display_header_footer=*/false,
+      /*print_background=*/true,
+      /*scale=*/1.0,
+      /*paper_width=*/8.5,
+      /*paper_height=*/11.0,
+      /*margin_top=*/0.4,
+      /*margin_bottom=*/0.4,
+      /*margin_left=*/0.4,
+      /*margin_right=*/0.4,
+      /*header_template=*/std::nullopt,
+      /*footer_template=*/std::nullopt,
+      /*prefer_css_page_size=*/true,
+      /*generate_tagged_pdf=*/true,
+      /*generate_document_outline=*/true);
+  if (!std::holds_alternative<printing::mojom::PrintPagesParamsPtr>(
+          params_or_err)) {
+    LOG(WARNING) << "PrintToPdf params error: "
+                 << std::get<std::string>(params_or_err);
+    return;
+  }
+
+  print_manager->PrintToPdf(
+      rfh, /*page_ranges=*/"",
+      std::move(std::get<printing::mojom::PrintPagesParamsPtr>(params_or_err)),
+      base::BindOnce(
+          [](base::WeakPtr<CleanWindow> weak_win, std::string filename,
+             bool for_print, print_to_pdf::PdfPrintResult result,
+             scoped_refptr<base::RefCountedMemory> data) {
+            if (!weak_win ||
+                result != print_to_pdf::PdfPrintResult::kPrintSuccess ||
+                !data || data->size() == 0) {
+              if (result != print_to_pdf::PdfPrintResult::kPrintSuccess) {
+                LOG(WARNING) << "PrintToPdf failed (result="
+                             << static_cast<int>(result) << ")";
+              }
+              return;
+            }
+            std::string pdf_bytes(reinterpret_cast<const char*>(data->data()),
+                                  data->size());
+            if (for_print) {
+              weak_win->PlatformPrintPdfBytes(filename, pdf_bytes);
+            } else {
+              weak_win->PlatformSavePdfBytes(filename, pdf_bytes);
+            }
+          },
+          weak_factory_.GetWeakPtr(), std::move(suggested_name), for_print));
+}
+
+void CleanWindow::SaveActivePdf() {
+  TabEntry* tab = ActiveTab();
+  if (!tab || !tab->web_contents) {
+    return;
+  }
+  if (tab->has_pdf()) {
+    PlatformSavePdf(tab->web_contents.get());
+  } else {
+    ExportWebContentsToPdf(tab->web_contents.get(), /*for_print=*/false);
+  }
+}
+
+void CleanWindow::PrintActivePdf() {
+  TabEntry* tab = ActiveTab();
+  if (!tab || !tab->web_contents) {
+    return;
+  }
+  if (tab->has_pdf()) {
+    PlatformPrintPdf(tab->web_contents.get());
+  } else {
+    ExportWebContentsToPdf(tab->web_contents.get(), /*for_print=*/true);
   }
 }
 
@@ -1448,6 +1897,25 @@ void CleanWindow::OnTabPrimaryPageChanged(content::WebContents* source,
   }
   ResetTabBlockedStats(tab);
   const GURL& url = source->GetVisibleURL();
+
+  // Clear any inline PDFKit overlay when navigating away to a non-PDF page
+  // (e.g., clicking Back, entering a new URL, or following a redirect).
+  if (tab->has_pdf() && url != tab->pdf_url) {
+    tab->pdf_url = GURL();
+    tab->pdf_filename.clear();
+    tab->pdf_bytes.clear();
+    PlatformClearTabPdf(source);
+    if (source == web_contents()) {
+      PlatformSetTabViewVisible(source, true);
+    }
+  }
+
+  // Reset stale find match counters on navigation.
+  tab->find_match_count = 0;
+  tab->find_active_ordinal = 0;
+  tab->find_request_id = 0;
+  tab->find_final_update = false;
+
   std::string new_host = url.is_valid() ? std::string(url.host()) : "";
   if (new_host != tab->last_favicon_host) {
     tab->last_favicon_host = new_host;
@@ -1459,12 +1927,13 @@ void CleanWindow::OnTabPrimaryPageChanged(content::WebContents* source,
   }
   if (source == web_contents()) {
     UpdateNavigationControls();
+    SyncActiveFindBarUI();
     // Cross-site navigations swap in a new RenderWidgetHostView on commit.
     // Focus it so page autofocus inputs (e.g. Google's search box) get the
     // blinking cursor immediately, unless the user is typing in the URL bar
     // or on a fresh about:blank tab.
-    if (!PlatformIsURLBarFocused() && url.is_valid() &&
-        url.spec() != url::kAboutBlankURL) {
+    if (!PlatformIsURLBarFocused() && !tab->find_bar_visible &&
+        url.is_valid() && url.spec() != url::kAboutBlankURL) {
       PlatformFocusWebContents(source);
     }
   }

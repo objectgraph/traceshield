@@ -135,6 +135,7 @@ void CleanBrowserMainParts::PostMainMessageLoopRun() {
   CleanSitePermissions::Get()->ClearAll(/*off_the_record=*/true);
   off_the_record_browser_context_.reset();
   browser_context_.reset();
+  CleanWindow::ShutdownPlatform();
 }
 
 }  // namespace clean_engine

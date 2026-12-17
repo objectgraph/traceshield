@@ -42,7 +42,10 @@
   // Unwind Chromium's RunLoop cleanly instead of AppKit's abrupt exit(0) so
   // BrowserMainLoop flushes encrypted SQLite cookies and HTTP cache metadata
   // cleanly to disk on ⌘Q, Sparkle restart, or SIGTERM.
-  clean_engine::CleanWindow::Shutdown();
+  if (NSApp.modalWindow) {
+    [NSApp abortModal];
+  }
+  clean_engine::CleanWindow::RequestShutdown();
 }
 
 - (IBAction)newDocument:(id)sender {
@@ -207,6 +210,36 @@
 - (IBAction)moveActiveTabToNewWindow:(id)sender {
   if (clean_engine::CleanWindow* win = clean_engine::CleanWindow::ActiveWindow()) {
     win->MoveActiveTabToNewWindow();
+  }
+}
+
+- (IBAction)findInPage:(id)sender {
+  if (clean_engine::CleanWindow* win = clean_engine::CleanWindow::ActiveWindow()) {
+    win->ShowFindBar();
+  }
+}
+
+- (IBAction)findNext:(id)sender {
+  if (clean_engine::CleanWindow* win = clean_engine::CleanWindow::ActiveWindow()) {
+    win->FindNext();
+  }
+}
+
+- (IBAction)findPrevious:(id)sender {
+  if (clean_engine::CleanWindow* win = clean_engine::CleanWindow::ActiveWindow()) {
+    win->FindPrevious();
+  }
+}
+
+- (IBAction)saveDocument:(id)sender {
+  if (clean_engine::CleanWindow* win = clean_engine::CleanWindow::ActiveWindow()) {
+    win->SaveActivePdf();
+  }
+}
+
+- (IBAction)printDocument:(id)sender {
+  if (clean_engine::CleanWindow* win = clean_engine::CleanWindow::ActiveWindow()) {
+    win->PrintActivePdf();
   }
 }
 
