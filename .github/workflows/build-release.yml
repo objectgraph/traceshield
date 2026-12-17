@@ -1,15 +1,6 @@
 name: Build, Audit & Publish Release (macOS arm64)
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "VERSION"
-      - "embedder/**"
-      - "adblock_rs/**"
-      - "config/**"
-      - "filters/custom.txt"
-      - "scripts/**"
   workflow_dispatch:
     inputs:
       publish_to_r2:
