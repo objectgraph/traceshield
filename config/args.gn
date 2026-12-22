@@ -23,8 +23,8 @@ google_default_client_secret = ""
 
 # Strip high-risk & unnecessary subsystems (balanced hardened profile).
 # Note: PDFium and Print Preview live above //content and are never linked by
-# //clean_engine; leaving their //chrome-level flags at default lets V8's
-# metagen.py run its internal `gn desc` cleanly without patching upstream.
+# //traceshield; enterprise_watermark is disabled below alongside v8_use_metagen
+# so builds stay zero-PDFium with zero upstream Chromium patches.
 enable_reporting = false
 enable_remoting = false
 enable_media_remoting = false
@@ -32,6 +32,11 @@ enable_media_remoting_rpc = false
 enable_mdns = false
 enable_widevine = false
 enterprise_watermark = false
+# V8's metagen runs an internal `gn desc` over the whole //chrome root without
+# --root-target, tripping //chrome/browser/ui/webui/watermark's assert when
+# enterprise_watermark = false. Disabling metagen uses V8's standard Torque
+# path cleanly with zero upstream Chromium patches.
+v8_use_metagen = false
 
 # Retain core security architecture + modern web compatibility (V8 JIT + WebGL + H.264/AAC/HEVC video)
 v8_enable_sandbox = true

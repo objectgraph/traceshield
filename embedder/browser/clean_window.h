@@ -69,7 +69,10 @@ class CleanWindow : public content::WebContentsDelegate {
       const gfx::Size& initial_size);
 
   static CleanWindow* FromWebContents(content::WebContents* web_contents);
+  static CleanWindow* KeyBrowserWindow();
   static CleanWindow* ActiveWindow();
+  static CleanWindow* MostRecentWindowForProfile(bool incognito);
+  static void RecordFocusedWindow(CleanWindow* window);
   static base::span<const raw_ptr<CleanWindow>> windows();
 
   // Tab management:
@@ -94,6 +97,7 @@ class CleanWindow : public content::WebContentsDelegate {
   size_t tab_count() const { return tabs_.size(); }
   size_t active_tab_index() const { return active_tab_index_; }
   bool is_incognito() const;
+  content::BrowserContext* browser_context() const { return browser_context_; }
   std::vector<TabInfo> GetTabInfos() const;
 
   void LoadURL(const GURL& url);
@@ -137,6 +141,8 @@ class CleanWindow : public content::WebContentsDelegate {
   void OpenBookmark(size_t index, bool new_tab);
   void RemoveBookmark(size_t index);
   void OnBookmarksChanged();
+  void OnDownloadsChanged();
+  void OnSettingsChanged();
 
   void ActionPerformed(int control);
   void URLEntered(const std::string& input);
@@ -162,6 +168,9 @@ class CleanWindow : public content::WebContentsDelegate {
   void OnSitePermissionsChanged();
   void ClearCurrentSiteData();
   void ClearAllBrowsingData();
+  static void ClearSiteDataForContext(content::BrowserContext* browser_context,
+                                      const std::string& host_or_site,
+                                      base::OnceClosure on_done);
   static void ClearAllDataForContext(content::BrowserContext* browser_context,
                                      base::OnceClosure on_done);
 
@@ -270,6 +279,7 @@ class CleanWindow : public content::WebContentsDelegate {
   // Platform macOS hooks (implemented in clean_window_mac.mm):
   static void PlatformInit();
   static void PlatformShutdown();
+  static CleanWindow* PlatformKeyBrowserWindow();
   static CleanWindow* PlatformActiveWindow();
   void PlatformCreateWindow(const gfx::Size& initial_size);
   gfx::Size PlatformContentSize() const;
@@ -286,6 +296,8 @@ class CleanWindow : public content::WebContentsDelegate {
   void PlatformEnableControl(NavControl control, bool enabled);
   void PlatformUpdateShieldUI();
   void PlatformUpdateBookmarksUI();
+  void PlatformUpdateDownloadsUI();
+  void PlatformUpdateSettingsUI();
   void PlatformUpdateFindBar(bool visible,
                              const std::u16string& query,
                              int active_ordinal,

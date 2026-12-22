@@ -27,6 +27,23 @@ if [[ ! -f "$ASC_KEY" ]]; then
   exit 1
 fi
 
+# Enforce fresh AdGuard/uBlock/EasyList filter bundle (<24h old) on every
+# shipping release unless explicitly bypassed with ALLOW_STALE_FILTERS=1.
+FILTERS_DAT="$ROOT/embedder/prebuilt/filters.dat"
+if [[ "${ALLOW_STALE_FILTERS:-0}" != "1" ]]; then
+  if [[ ! -f "$FILTERS_DAT" ]]; then
+    echo "ERROR: $FILTERS_DAT missing. Run ./scripts/update_filters.sh and ./scripts/build.sh first." >&2
+    exit 1
+  fi
+  FILTERS_MTIME="$(stat -f%m "$FILTERS_DAT")"
+  NOW_EPOCH="$(date -u +%s)"
+  AGE_HOURS="$(( (NOW_EPOCH - FILTERS_MTIME) / 3600 ))"
+  if (( NOW_EPOCH - FILTERS_MTIME > 86400 )); then
+    echo "ERROR: $FILTERS_DAT is ${AGE_HOURS}h old (>24h). Run ./scripts/update_filters.sh and ./scripts/build.sh before signing a release (or pass ALLOW_STALE_FILTERS=1)." >&2
+    exit 1
+  fi
+fi
+
 # Ensure Sparkle.framework is bundled
 if [[ ! -d "$SRC_APP/Contents/Frameworks/Sparkle.framework" ]]; then
   bash "$ROOT/scripts/fetch_sparkle.sh"

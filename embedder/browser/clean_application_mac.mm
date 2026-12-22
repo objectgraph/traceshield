@@ -4,8 +4,14 @@
 #include "base/check.h"
 #include "base/observer_list.h"
 #include "traceshield/browser/clean_about_mac.h"
+#include "traceshield/browser/clean_bookmarks_manager_mac.h"
 #include "traceshield/browser/clean_browser_context.h"
 #include "traceshield/browser/clean_content_browser_client.h"
+#include "traceshield/browser/clean_downloads_ui_mac.h"
+#include "traceshield/browser/clean_settings.h"
+#include "traceshield/browser/clean_settings_mac.h"
+#include "traceshield/browser/clean_site_permissions.h"
+#include "traceshield/browser/clean_storage_inspector_mac.h"
 #include "traceshield/browser/clean_updater_mac.h"
 #include "traceshield/browser/clean_window.h"
 #include "content/public/browser/native_event_processor_mac.h"
@@ -42,18 +48,40 @@
   // Unwind Chromium's RunLoop cleanly instead of AppKit's abrupt exit(0) so
   // BrowserMainLoop flushes encrypted SQLite cookies and HTTP cache metadata
   // cleanly to disk on ⌘Q, Sparkle restart, or SIGTERM.
-  if (NSApp.modalWindow) {
+  const BOOL had_modal = (NSApp.modalWindow != nil);
+  if (had_modal) {
     [NSApp abortModal];
   }
-  clean_engine::CleanWindow::RequestShutdown();
+  for (NSWindow* w in [NSApp.windows copy]) {
+    if (!w.isSheet) {
+      for (NSWindow* sheet in [w.sheets copy]) {
+        [w endSheet:sheet returnCode:NSModalResponseAbort];
+      }
+      [w orderOut:nil];
+    }
+  }
+  if (had_modal) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      clean_engine::CleanWindow::RequestShutdown();
+    });
+  } else {
+    clean_engine::CleanWindow::RequestShutdown();
+  }
 }
 
 - (IBAction)newDocument:(id)sender {
   auto* client = clean_engine::CleanContentBrowserClient::Get();
   if (client && client->browser_context()) {
+    GURL start_url(url::kAboutBlankURL);
+    std::string homepage = clean_engine::CleanSettings::Get()->GetHomepageURL();
+    if (!homepage.empty()) {
+      GURL home_url(homepage);
+      if (home_url.is_valid() && home_url.SchemeIsHTTPOrHTTPS()) {
+        start_url = std::move(home_url);
+      }
+    }
     clean_engine::CleanWindow::CreateNewWindow(
-        client->browser_context(), GURL(url::kAboutBlankURL), nullptr,
-        gfx::Size());
+        client->browser_context(), start_url, nullptr, gfx::Size());
   }
 }
 
@@ -83,11 +111,39 @@
     return;
   }
 
-  if (clean_engine::CleanWindow* win = clean_engine::CleanWindow::ActiveWindow()) {
-    win->ClearAllBrowsingData();
-  } else if (auto* client = clean_engine::CleanContentBrowserClient::Get()) {
-    clean_engine::CleanWindow::ClearAllDataForContext(
-        client->browser_context(), base::OnceClosure());
+  // Always clear persistent on-disk data AND any active Incognito session
+  // (without lazily creating an OTR context when none exists).
+  auto* client = clean_engine::CleanContentBrowserClient::Get();
+  clean_engine::CleanWindow* active = clean_engine::CleanWindow::ActiveWindow();
+  bool cleared_normal = false;
+  bool cleared_otr = false;
+  if (active) {
+    active->ClearAllBrowsingData();
+    if (active->is_incognito()) {
+      cleared_otr = true;
+    } else {
+      cleared_normal = true;
+    }
+  }
+  if (client) {
+    if (!cleared_normal && client->browser_context()) {
+      clean_engine::CleanSitePermissions::Get()->ClearAll(
+          /*off_the_record=*/false);
+      clean_engine::CleanWindow::ClearAllDataForContext(
+          client->browser_context(), base::OnceClosure());
+    }
+    if (!cleared_otr && client->existing_off_the_record_browser_context()) {
+      clean_engine::CleanSitePermissions::Get()->ClearAll(
+          /*off_the_record=*/true);
+      clean_engine::CleanWindow::ClearAllDataForContext(
+          client->existing_off_the_record_browser_context(),
+          base::OnceClosure());
+    }
+  }
+  for (clean_engine::CleanWindow* w : clean_engine::CleanWindow::windows()) {
+    if (w) {
+      w->OnSitePermissionsChanged();
+    }
   }
 }
 
@@ -100,8 +156,20 @@
 }
 
 - (IBAction)closeCurrentTab:(id)sender {
-  if (clean_engine::CleanWindow* win = clean_engine::CleanWindow::ActiveWindow()) {
+  if (NSApp.modalWindow) {
+    return;
+  }
+  NSWindow* keyWin = NSApp.keyWindow;
+  if (keyWin && (keyWin.attachedSheet || keyWin.isSheet)) {
+    return;
+  }
+  if (clean_engine::CleanWindow* win =
+          clean_engine::CleanWindow::KeyBrowserWindow()) {
     win->CloseActiveTab();
+    return;
+  }
+  if (keyWin) {
+    [keyWin performClose:sender];
   }
 }
 
@@ -177,6 +245,33 @@
 
 - (IBAction)checkForUpdates:(id)sender {
   clean_engine::CleanUpdater::CheckForUpdates();
+}
+
+- (IBAction)showSettings:(id)sender {
+  clean_engine::ShowSettingsWindow();
+}
+
+- (IBAction)showStorageInspector:(id)sender {
+  content::BrowserContext* ctx = nullptr;
+  std::string host;
+  if (clean_engine::CleanWindow* win = clean_engine::CleanWindow::ActiveWindow()) {
+    ctx = win->browser_context();
+    host = win->CurrentHost();
+  }
+  clean_engine::ShowStorageInspectorWindow(ctx, host);
+}
+
+- (IBAction)showBookmarksManager:(id)sender {
+  clean_engine::ShowBookmarksManagerWindow(
+      clean_engine::CleanWindow::ActiveWindow());
+}
+
+- (IBAction)showDownloads:(id)sender {
+  content::BrowserContext* ctx = nullptr;
+  if (clean_engine::CleanWindow* win = clean_engine::CleanWindow::ActiveWindow()) {
+    ctx = win->browser_context();
+  }
+  clean_engine::ShowDownloadsWindow(ctx);
 }
 
 - (IBAction)toggleBookmark:(id)sender {

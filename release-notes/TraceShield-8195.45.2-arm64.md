@@ -1,0 +1,7 @@
+### What's New in TraceShield 160.0.8195.45 (Build 2)
+
+- **Cookies & Site Storage Inspector (`⌥⌘I`):** Added a native macOS Cookies & Site Storage window with an interactive squarified treemap (**Global Storage**, **Sites by Storage**, and **Sites by Cookies**), real on-disk byte calibration, per-site category breakdown bar, live cookies table (values hidden to protect active sessions), per-cookie deletion, **Clear Cookies**, **Clear Site Data**, **Clear HTTP Cache**, and **Clear All…** — also accessible directly from the Shield popover.
+- **Bookmarks & Folders Manager (`⌥⌘B`):** Added a native Bookmarks Manager with a folder sidebar (`All Bookmarks`, `Bookmarks Bar`, custom folders), multi-select drag-and-drop reordering and drag-onto-folder organization, inline Title/URL/Folder editor, Netscape `bookmarks.html` Import/Export with folder preservation, and Bookmarks Bar folder dropdowns + overflow menu (`»`).
+- **Inline Bookmarks Bar Editing:** Right-click any bookmark pill, folder pill, or empty space on the Bookmarks Bar to edit bookmarks, move to folders, rename/delete folders, or add pages directly without leaving the window.
+- **Navigation, Shortcuts & Window Fixes:** Fixed tab titles not updating on Back/Forward Cache navigation, fixed `⇧⌘-` zoom-out, fixed `⌘W` / `⌘Q` when focused on utility windows or open sheets, and ensured launched browser windows activate cleanly to the front.
+- **Bundled Filter Refresh:** Refreshed all 12 bundled adblock filter lists (`785,015` rules and `261` scriptlet/surrogate resources on `adblock-rust` `0.13.7`).

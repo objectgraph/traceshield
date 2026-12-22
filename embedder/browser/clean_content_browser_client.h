@@ -29,6 +29,7 @@ class CleanContentBrowserClient : public content::ContentBrowserClient {
 
   CleanBrowserContext* browser_context();
   CleanBrowserContext* off_the_record_browser_context();
+  CleanBrowserContext* existing_off_the_record_browser_context();
   void MaybeDestroyOffTheRecordContext();
 
   // content::ContentBrowserClient:
@@ -101,6 +102,8 @@ class CleanContentBrowserClient : public content::ContentBrowserClient {
   std::unique_ptr<content::AuthenticatorRequestClientDelegate>
   GetWebAuthenticationRequestDelegate(
       content::RenderFrameHost* render_frame_host) override;
+  download::QuarantineConnectionCallback GetQuarantineConnectionCallback()
+      override;
 
  private:
   raw_ptr<CleanBrowserMainParts, DanglingUntriaged> browser_main_parts_ =

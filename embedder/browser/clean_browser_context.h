@@ -14,6 +14,7 @@ class InMemoryClientHintsControllerDelegate;
 
 namespace clean_engine {
 
+class CleanDownloadManagerDelegate;
 class CleanPermissionManager;
 
 class CleanBrowserContext : public content::BrowserContext {
@@ -49,6 +50,7 @@ class CleanBrowserContext : public content::BrowserContext {
   const bool off_the_record_;
   base::FilePath path_;
   std::unique_ptr<SimpleFactoryKey> key_;
+  std::unique_ptr<CleanDownloadManagerDelegate> download_manager_delegate_;
   std::unique_ptr<CleanPermissionManager> permission_manager_;
   std::unique_ptr<content::PlatformNotificationService>
       platform_notification_service_;

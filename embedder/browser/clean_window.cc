@@ -30,6 +30,8 @@
 #include "traceshield/browser/clean_content_browser_client.h"
 #include "traceshield/browser/clean_media_mac.h"
 #include "traceshield/browser/clean_pinned_tabs.h"
+#include "traceshield/browser/clean_settings.h"
+#include "traceshield/browser/clean_settings_mac.h"
 #include "traceshield/browser/clean_site_permissions.h"
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/browsing_data_filter_builder.h"
@@ -45,6 +47,7 @@
 #include "content/public/browser/render_process_host.h"
 #include "content/public/browser/renderer_preferences_util.h"
 #include "content/public/browser/site_instance.h"
+#include "content/public/browser/weak_document_ptr.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "content/public/common/stop_find_action.h"
@@ -71,12 +74,20 @@ constexpr size_t kMaxBlockedEntriesPerPage = 60;
 
 base::OnceClosure* g_quit_closure = nullptr;
 std::vector<raw_ptr<CleanWindow>>* g_windows = nullptr;
+std::vector<raw_ptr<CleanWindow>>* g_focus_order = nullptr;
 bool g_shutdown_requested = false;
 bool g_shutdown_completed = false;
 
 bool IsBlockedScheme(const GURL& url) {
+  if (!url.is_valid()) {
+    return false;
+  }
+  if (url.SchemeIs("view-source")) {
+    return IsBlockedScheme(GURL(url.GetContent()));
+  }
   return url.SchemeIs("devtools") || url.SchemeIs("chrome-devtools") ||
-         url.SchemeIs("chrome");
+         url.SchemeIs("chrome") || url.SchemeIs("chrome-untrusted") ||
+         url.SchemeIs("javascript");
 }
 
 void RunQuitClosure() {
@@ -93,6 +104,7 @@ constexpr uint64_t kAllClearableDataTypes =
     content::BrowsingDataRemover::DATA_TYPE_COOKIES |
     content::BrowsingDataRemover::DATA_TYPE_CACHE |
     content::BrowsingDataRemover::DATA_TYPE_DOM_STORAGE |
+    content::BrowsingDataRemover::DATA_TYPE_MEDIA_LICENSES |
     content::BrowsingDataRemover::DATA_TYPE_PRIVACY_SANDBOX |
     content::BrowsingDataRemover::DATA_TYPE_DEVICE_BOUND_SESSIONS |
     content::BrowsingDataRemover::DATA_TYPE_PREFETCH_CACHE |
@@ -310,6 +322,10 @@ CleanWindow::CleanWindow(content::BrowserContext* browser_context)
     g_windows = new std::vector<raw_ptr<CleanWindow>>();
   }
   g_windows->push_back(this);
+  if (!g_focus_order) {
+    g_focus_order = new std::vector<raw_ptr<CleanWindow>>();
+  }
+  g_focus_order->push_back(this);
 }
 
 CleanWindow::~CleanWindow() {
@@ -325,6 +341,14 @@ CleanWindow::~CleanWindow() {
   tabs_.clear();
 
   PlatformCleanUp();
+
+  if (g_focus_order) {
+    std::erase(*g_focus_order, this);
+    if (g_focus_order->empty()) {
+      delete g_focus_order;
+      g_focus_order = nullptr;
+    }
+  }
 
   CHECK(g_windows);
   std::erase(*g_windows, this);
@@ -433,9 +457,51 @@ CleanWindow* CleanWindow::FromWebContents(content::WebContents* web_contents) {
 }
 
 // static
+CleanWindow* CleanWindow::KeyBrowserWindow() {
+  return PlatformKeyBrowserWindow();
+}
+
+// static
+void CleanWindow::RecordFocusedWindow(CleanWindow* window) {
+  if (!window || !g_windows) {
+    return;
+  }
+  if (std::find(g_windows->begin(), g_windows->end(), window) ==
+      g_windows->end()) {
+    return;
+  }
+  if (!g_focus_order) {
+    g_focus_order = new std::vector<raw_ptr<CleanWindow>>();
+  }
+  std::erase(*g_focus_order, window);
+  g_focus_order->push_back(window);
+}
+
+// static
+CleanWindow* CleanWindow::MostRecentWindowForProfile(bool incognito) {
+  if (g_focus_order) {
+    for (auto it = g_focus_order->rbegin(); it != g_focus_order->rend(); ++it) {
+      if (*it && (*it)->is_incognito() == incognito) {
+        return it->get();
+      }
+    }
+  }
+  auto wins = windows();
+  for (auto it = wins.rbegin(); it != wins.rend(); ++it) {
+    if (*it && (*it)->is_incognito() == incognito) {
+      return it->get();
+    }
+  }
+  return nullptr;
+}
+
+// static
 CleanWindow* CleanWindow::ActiveWindow() {
   if (CleanWindow* win = PlatformActiveWindow()) {
     return win;
+  }
+  if (g_focus_order && !g_focus_order->empty()) {
+    return g_focus_order->back().get();
   }
   auto wins = windows();
   return wins.empty() ? nullptr : wins.back().get();
@@ -535,6 +601,15 @@ content::WebContents* CleanWindow::AddTab(
 }
 
 content::WebContents* CleanWindow::AddNewBlankTab() {
+  if (!is_incognito()) {
+    const std::string homepage = CleanSettings::Get()->GetHomepageURL();
+    if (!homepage.empty()) {
+      GURL url(homepage);
+      if (url.is_valid() && url.SchemeIsHTTPOrHTTPS()) {
+        return AddTab(url, nullptr, /*select=*/true);
+      }
+    }
+  }
   content::WebContents* wc = AddTab(GURL(), nullptr, /*select=*/true);
   PlatformSetURL(GURL());
   PlatformFocusURLBar();
@@ -1414,6 +1489,15 @@ void CleanWindow::OnBookmarksChanged() {
   PlatformUpdateBookmarksUI();
 }
 
+void CleanWindow::OnDownloadsChanged() {
+  PlatformUpdateDownloadsUI();
+}
+
+void CleanWindow::OnSettingsChanged() {
+  PlatformUpdateSettingsUI();
+  PlatformUpdateShieldUI();
+}
+
 void CleanWindow::ActionPerformed(int control) {
   switch (control) {
     case kNavBack:
@@ -1434,23 +1518,7 @@ void CleanWindow::ActionPerformed(int control) {
 }
 
 void CleanWindow::URLEntered(const std::string& raw_input) {
-  std::string trimmed;
-  base::TrimWhitespaceASCII(raw_input, base::TRIM_ALL, &trimmed);
-  if (trimmed.empty()) {
-    return;
-  }
-
-  // Strictly interpret as a URL; NEVER forward bare text to a search engine.
-  GURL url(trimmed);
-  if (!url.has_scheme()) {
-    if (base::StartsWith(trimmed, "localhost") ||
-        base::StartsWith(trimmed, "127.0.0.1") ||
-        base::StartsWith(trimmed, "[::1]")) {
-      url = GURL("http://" + trimmed);
-    } else {
-      url = GURL("https://" + trimmed);
-    }
-  }
+  GURL url = CleanSettings::Get()->ResolveAddressBarInput(raw_input);
   if (url.is_valid() && !IsBlockedScheme(url)) {
     LoadURL(url);
   }
@@ -1548,6 +1616,7 @@ void CleanWindow::SetGlobalShieldEnabled(bool enabled) {
     win->ResetTabBlockedStats(win->ActiveTab());
     win->Reload();
   }
+  RefreshSettingsWindow();
 }
 
 bool CleanWindow::IsSiteMicrophoneAllowed() const {
@@ -1607,10 +1676,56 @@ void CleanWindow::OnSitePermissionsChanged() {
 }
 
 // static
+// static
+void CleanWindow::ClearSiteDataForContext(
+    content::BrowserContext* browser_context,
+    const std::string& host_or_site,
+    base::OnceClosure on_done) {
+  if (!browser_context || browser_context->ShutdownStarted()) {
+    if (on_done) {
+      std::move(on_done).Run();
+    }
+    return;
+  }
+  const std::string site_domain =
+      CleanSitePermissions::SiteKeyForHost(host_or_site);
+  if (site_domain.empty()) {
+    if (on_done) {
+      std::move(on_done).Run();
+    }
+    return;
+  }
+  CleanSitePermissions::Get()->ClearForSite(
+      site_domain, browser_context->IsOffTheRecord());
+
+  // Use domain-only scoping (never AddOrigin on a filter shared with
+  // DATA_TYPE_COOKIES, which violates BrowsingDataFilterBuilder's contract).
+  auto filter = content::BrowsingDataFilterBuilder::Create(
+      content::BrowsingDataFilterBuilder::Mode::kDelete,
+      content::BrowsingDataFilterBuilder::OriginMatchingMode::
+          kOriginAndThirdParty);
+  filter->AddRegisterableDomain(site_domain);
+
+  content::BrowsingDataRemover* remover =
+      browser_context->GetBrowsingDataRemover();
+  if (!remover) {
+    if (on_done) {
+      std::move(on_done).Run();
+    }
+    return;
+  }
+  auto* observer =
+      new SelfDeletingRemovalObserver(remover, std::move(on_done));
+  remover->RemoveWithFilterAndReply(base::Time(), base::Time::Max(),
+                                    kAllClearableDataTypes, kAllOriginTypes,
+                                    std::move(filter), observer);
+}
+
+// static
 void CleanWindow::ClearAllDataForContext(
     content::BrowserContext* browser_context,
     base::OnceClosure on_done) {
-  if (!browser_context) {
+  if (!browser_context || browser_context->ShutdownStarted()) {
     if (on_done) {
       std::move(on_done).Run();
     }
@@ -1618,11 +1733,79 @@ void CleanWindow::ClearAllDataForContext(
   }
   content::BrowsingDataRemover* remover =
       browser_context->GetBrowsingDataRemover();
+  if (!remover) {
+    if (on_done) {
+      std::move(on_done).Run();
+    }
+    return;
+  }
   auto* observer =
       new SelfDeletingRemovalObserver(remover, std::move(on_done));
   remover->RemoveAndReply(base::Time(), base::Time::Max(),
                           kAllClearableDataTypes, kAllOriginTypes, observer);
 }
+
+namespace {
+
+// Builds a post-clear reload callback bound to the initiating committed GET
+// document. Skips automatic reload when a navigation is already pending, when
+// there is no committed HTTP(S) entry, when the entry has POST data (to avoid
+// silent form resubmission), or if the tab navigates/closes before completion.
+base::OnceClosure BuildPostClearReloadCallback(content::WebContents* wc) {
+  if (!wc || wc->HasUncommittedNavigationInPrimaryMainFrame()) {
+    return base::DoNothing();
+  }
+  content::NavigationEntry* entry = wc->GetController().GetLastCommittedEntry();
+  if (!entry || entry->GetHasPostData()) {
+    return base::DoNothing();
+  }
+  const GURL committed_url = entry->GetURL();
+  if (!committed_url.is_valid() || !committed_url.SchemeIsHTTPOrHTTPS()) {
+    return base::DoNothing();
+  }
+  content::RenderFrameHost* rfh = wc->GetPrimaryMainFrame();
+  if (!rfh) {
+    return base::DoNothing();
+  }
+  return base::BindOnce(
+      [](base::WeakPtr<content::WebContents> target,
+         content::WeakDocumentPtr expected_doc,
+         int expected_entry_id,
+         GURL expected_url) {
+        if (!target || target->HasUncommittedNavigationInPrimaryMainFrame()) {
+          return;
+        }
+        content::RenderFrameHost* expected_rfh =
+            expected_doc.AsRenderFrameHostIfValid();
+        if (!expected_rfh || target->GetPrimaryMainFrame() != expected_rfh) {
+          return;
+        }
+        content::NavigationEntry* current_entry =
+            target->GetController().GetLastCommittedEntry();
+        if (!current_entry || current_entry->GetHasPostData() ||
+            current_entry->GetUniqueID() != expected_entry_id ||
+            current_entry->GetURL() != expected_url ||
+            target->GetVisibleURL() != expected_url) {
+          return;
+        }
+        CleanWindow* w = CleanWindow::FromWebContents(target.get());
+        if (!w) {
+          return;
+        }
+        // Reload ONLY the initiating WebContents (never ActiveTab()), with
+        // check_for_repost=true as defense-in-depth, and do not steal focus if
+        // the user switched to another tab while clearing.
+        target->GetController().Reload(content::ReloadType::NORMAL,
+                                       /*check_for_repost=*/true);
+        if (w->web_contents() == target.get()) {
+          target->Focus();
+        }
+      },
+      wc->GetWeakPtr(), rfh->GetWeakDocumentPtr(), entry->GetUniqueID(),
+      committed_url);
+}
+
+}  // namespace
 
 void CleanWindow::ClearCurrentSiteData() {
   content::WebContents* wc = web_contents();
@@ -1633,57 +1816,16 @@ void CleanWindow::ClearCurrentSiteData() {
   if (!url.is_valid() || url.host().empty()) {
     return;
   }
-  CleanSitePermissions::Get()->ClearForHost(std::string(url.host()),
-                                            is_incognito());
+  ClearSiteDataForContext(browser_context_, std::string(url.host()),
+                          BuildPostClearReloadCallback(wc));
   PlatformUpdateShieldUI();
-
-  auto filter = content::BrowsingDataFilterBuilder::Create(
-      content::BrowsingDataFilterBuilder::Mode::kDelete);
-  filter->AddOrigin(url::Origin::Create(url));
-  std::string domain =
-      net::registry_controlled_domains::GetDomainAndRegistry(
-          url, net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES);
-  if (!domain.empty()) {
-    filter->AddRegisterableDomain(domain);
-  } else {
-    filter->AddRegisterableDomain(std::string(url.host()));
-  }
-
-  base::WeakPtr<content::WebContents> weak_wc = wc->GetWeakPtr();
-  content::BrowsingDataRemover* remover =
-      browser_context_->GetBrowsingDataRemover();
-  auto* observer = new SelfDeletingRemovalObserver(
-      remover, base::BindOnce(
-                   [](base::WeakPtr<content::WebContents> target) {
-                     if (target) {
-                       if (CleanWindow* w =
-                               CleanWindow::FromWebContents(target.get())) {
-                         w->Reload();
-                       }
-                     }
-                   },
-                   weak_wc));
-  remover->RemoveWithFilterAndReply(base::Time(), base::Time::Max(),
-                                    kAllClearableDataTypes, kAllOriginTypes,
-                                    std::move(filter), observer);
 }
 
 void CleanWindow::ClearAllBrowsingData() {
   CleanSitePermissions::Get()->ClearAll(is_incognito());
   PlatformUpdateShieldUI();
-  base::WeakPtr<content::WebContents> weak_wc =
-      web_contents() ? web_contents()->GetWeakPtr() : nullptr;
-  ClearAllDataForContext(
-      browser_context_,
-      base::BindOnce(
-          [](base::WeakPtr<content::WebContents> target) {
-            if (target) {
-              if (CleanWindow* w = CleanWindow::FromWebContents(target.get())) {
-                w->Reload();
-              }
-            }
-          },
-          weak_wc));
+  ClearAllDataForContext(browser_context_,
+                         BuildPostClearReloadCallback(web_contents()));
 }
 
 void CleanWindow::UpdateNavigationControls() {
@@ -1762,9 +1904,38 @@ void CleanWindow::CloseContents(content::WebContents* source) {
   }
 }
 
+namespace {
+
+std::u16string ComputeDisplayTitleForWebContents(content::WebContents* source) {
+  if (!source) {
+    return {};
+  }
+  const GURL url = source->GetVisibleURL();
+  if (!url.is_valid() || url.spec() == url::kAboutBlankURL) {
+    return {};
+  }
+  if (content::NavigationEntry* entry =
+          source->GetController().GetVisibleEntry()) {
+    if (!entry->GetTitle().empty()) {
+      return entry->GetTitle();
+    }
+  }
+  return {};
+}
+
+}  // namespace
+
 void CleanWindow::NavigationStateChanged(
     content::WebContents* source,
     content::InvalidateTypes changed_flags) {
+  TabEntry* tab = FindTab(source);
+  if (tab && !tab->has_pdf() && !source->IsCrashed() &&
+      (changed_flags & content::INVALIDATE_TYPE_TITLE)) {
+    tab->title = ComputeDisplayTitleForWebContents(source);
+    if (source == web_contents()) {
+      PlatformSetTitle(tab->title);
+    }
+  }
   if (source == web_contents()) {
     if (changed_flags & content::INVALIDATE_TYPE_URL) {
       PlatformSetURL(source->GetVisibleURL());
@@ -1879,7 +2050,7 @@ bool CleanWindow::IsFullscreenForTabOrPending(
 void CleanWindow::OnTabTitleChanged(content::WebContents* source,
                                     content::NavigationEntry* entry) {
   TabEntry* tab = FindTab(source);
-  if (!tab || !entry) {
+  if (!tab || !entry || tab->has_pdf() || source->IsCrashed()) {
     return;
   }
   tab->title = entry->GetTitle();
@@ -1907,6 +2078,15 @@ void CleanWindow::OnTabPrimaryPageChanged(content::WebContents* source,
     PlatformClearTabPdf(source);
     if (source == web_contents()) {
       PlatformSetTabViewVisible(source, true);
+    }
+  }
+
+  // Refresh tab & window title immediately on page swap (essential for
+  // Back/Forward Cache restores where TitleWasSet does not re-fire).
+  if (!tab->has_pdf() && !source->IsCrashed()) {
+    tab->title = ComputeDisplayTitleForWebContents(source);
+    if (source == web_contents()) {
+      PlatformSetTitle(tab->title);
     }
   }
 

@@ -25,6 +25,9 @@ class CleanBrowserMainParts : public content::BrowserMainParts {
 
   CleanBrowserContext* browser_context() { return browser_context_.get(); }
   CleanBrowserContext* off_the_record_browser_context();
+  CleanBrowserContext* existing_off_the_record_browser_context() {
+    return off_the_record_browser_context_.get();
+  }
   void MaybeDestroyOffTheRecordContext();
 
  private:

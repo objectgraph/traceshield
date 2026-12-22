@@ -4,7 +4,10 @@
 
 #include "traceshield/app/paths_mac.h"
 #include "traceshield/browser/clean_content_browser_client.h"
+#include "traceshield/browser/clean_download_manager_delegate.h"
+#include "traceshield/browser/clean_downloads_ui_mac.h"
 #include "traceshield/browser/clean_permission_manager.h"
+#include "traceshield/browser/clean_storage_inspector_mac.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "components/client_hints/browser/in_memory_client_hints_controller_delegate.h"
@@ -71,6 +74,12 @@ CleanBrowserContext::CleanBrowserContext(bool off_the_record)
 }
 
 CleanBrowserContext::~CleanBrowserContext() {
+  NotifyStorageInspectorContextWillBeDestroyed(this);
+  NotifyDownloadsContextWillBeDestroyed(this);
+  if (download_manager_delegate_) {
+    download_manager_delegate_->Shutdown();
+    download_manager_delegate_.reset();
+  }
   NotifyWillBeDestroyed();
   DependencyManager::PerformInterlockedTwoPhaseShutdown(
       BrowserContextDependencyManager::GetInstance(), this,
@@ -94,7 +103,12 @@ bool CleanBrowserContext::IsOffTheRecord() {
 
 content::DownloadManagerDelegate*
 CleanBrowserContext::GetDownloadManagerDelegate() {
-  return nullptr;
+  if (!download_manager_delegate_) {
+    download_manager_delegate_ =
+        std::make_unique<CleanDownloadManagerDelegate>(this);
+    download_manager_delegate_->EnsureAttached();
+  }
+  return download_manager_delegate_.get();
 }
 
 content::BrowserPluginGuestManager* CleanBrowserContext::GetGuestManager() {

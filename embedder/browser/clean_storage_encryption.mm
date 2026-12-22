@@ -3,6 +3,7 @@
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 
+#include <atomic>
 #include <optional>
 #include <string>
 #include <utility>
@@ -120,6 +121,9 @@ LoadOrCreateMacKeychainKey() {
   }
 }
 
+std::atomic<int> g_encryption_status{
+    static_cast<int>(clean_engine::CleanStorageEncryption::Status::kPending)};
+
 class CleanKeychainKeyProvider final : public os_crypt_async::KeyProvider {
  public:
   explicit CleanKeychainKeyProvider(bool use_ephemeral)
@@ -130,6 +134,10 @@ class CleanKeychainKeyProvider final : public os_crypt_async::KeyProvider {
     if (use_ephemeral_) {
       std::vector<uint8_t> key_bytes =
           crypto::RandBytesAsVector(kAes256KeySize);
+      g_encryption_status.store(
+          static_cast<int>(
+              clean_engine::CleanStorageEncryption::Status::kEphemeralActive),
+          std::memory_order_relaxed);
       LOG(INFO) << "TraceShield storage encryption active (AES-256-GCM, "
                    "ephemeral key)";
       os_crypt_async::Encryptor::Key key(
@@ -140,11 +148,19 @@ class CleanKeychainKeyProvider final : public os_crypt_async::KeyProvider {
 
     auto stored = LoadOrCreateMacKeychainKey();
     if (!stored.has_value()) {
+      g_encryption_status.store(
+          static_cast<int>(clean_engine::CleanStorageEncryption::Status::
+                               kKeychainUnavailable),
+          std::memory_order_relaxed);
       std::move(callback).Run(kKeyProviderTag,
                               base::unexpected(stored.error()));
       return;
     }
 
+    g_encryption_status.store(
+        static_cast<int>(
+            clean_engine::CleanStorageEncryption::Status::kKeychainActive),
+        std::memory_order_relaxed);
     LOG(INFO) << "TraceShield storage encryption active (AES-256-GCM, "
                  "macOS Keychain)";
     os_crypt_async::Encryptor::Key key(
@@ -175,6 +191,12 @@ CleanStorageEncryption::CleanStorageEncryption(
 }
 
 CleanStorageEncryption::~CleanStorageEncryption() = default;
+
+// static
+CleanStorageEncryption::Status CleanStorageEncryption::CurrentStatus() {
+  return static_cast<Status>(
+      g_encryption_status.load(std::memory_order_relaxed));
+}
 
 mojo::PendingRemote<network::mojom::CookieEncryptionProvider>
 CleanStorageEncryption::BindCookieEncryptionProvider() {

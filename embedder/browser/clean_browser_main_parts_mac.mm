@@ -31,10 +31,59 @@
       NSEventModifierFlagCommand | NSEventModifierFlagShift;
   [menu addItem:toggle_bar];
 
-  const auto& items = clean_engine::CleanBookmarksStore::Get()->items();
-  if (!items.empty()) {
+  NSMenuItem* manage_bm = [[NSMenuItem alloc]
+      initWithTitle:@"Manage Bookmarks…"
+             action:@selector(showBookmarksManager:)
+      keyEquivalent:@"b"];
+  manage_bm.keyEquivalentModifierMask =
+      NSEventModifierFlagCommand | NSEventModifierFlagOption;
+  [menu addItem:manage_bm];
+
+  auto* store = clean_engine::CleanBookmarksStore::Get();
+  const auto& folders = store->folders();
+  const auto& items = store->items();
+  if (!folders.empty() || !items.empty()) {
     [menu addItem:[NSMenuItem separatorItem]];
+    // Folders as submenus first
+    for (const auto& folder : folders) {
+      NSString* fname = base::SysUTF8ToNSString(folder);
+      NSMenuItem* fItem =
+          [[NSMenuItem alloc] initWithTitle:fname
+                                     action:nil
+                              keyEquivalent:@""];
+      fItem.image = [NSImage imageWithSystemSymbolName:@"folder.fill"
+                              accessibilityDescription:@"Folder"];
+      NSMenu* sub = [[NSMenu alloc] initWithTitle:fname];
+      bool any = false;
+      for (size_t i = 0; i < items.size(); ++i) {
+        if (items[i].folder != folder) {
+          continue;
+        }
+        any = true;
+        NSString* title = base::SysUTF16ToNSString(items[i].title);
+        NSMenuItem* entry =
+            [[NSMenuItem alloc] initWithTitle:title
+                                       action:@selector(openBookmarkFromMenu:)
+                                keyEquivalent:@""];
+        entry.tag = static_cast<NSInteger>(i);
+        entry.toolTip = base::SysUTF8ToNSString(items[i].url.spec());
+        [sub addItem:entry];
+      }
+      if (!any) {
+        NSMenuItem* empty = [[NSMenuItem alloc] initWithTitle:@"(Empty)"
+                                                       action:nil
+                                                keyEquivalent:@""];
+        empty.enabled = NO;
+        [sub addItem:empty];
+      }
+      fItem.submenu = sub;
+      [menu addItem:fItem];
+    }
+    // Top-level Bookmarks Bar items
     for (size_t i = 0; i < items.size(); ++i) {
+      if (!items[i].folder.empty()) {
+        continue;
+      }
       NSString* title = base::SysUTF16ToNSString(items[i].title);
       NSMenuItem* entry =
           [[NSMenuItem alloc] initWithTitle:title
@@ -68,6 +117,13 @@ NSMenu* BuildAppMenu() {
   [menu addItem:CreateMenuItem(@"Check for Updates…",
                                @selector(checkForUpdates:), @"")];
   [menu addItem:[NSMenuItem separatorItem]];
+  [menu addItem:CreateMenuItem(@"Settings…", @selector(showSettings:), @",")];
+  [menu addItem:[NSMenuItem separatorItem]];
+  NSMenuItem* storage_item = CreateMenuItem(
+      @"Cookies & Storage…", @selector(showStorageInspector:), @"i");
+  storage_item.keyEquivalentModifierMask =
+      NSEventModifierFlagCommand | NSEventModifierFlagOption;
+  [menu addItem:storage_item];
   NSMenuItem* clear_item = CreateMenuItem(
       @"Clear Browsing Data…", @selector(clearBrowsingData:), @"\b");
   clear_item.keyEquivalentModifierMask =
@@ -193,6 +249,13 @@ NSMenu* BuildWindowMenu() {
                                @selector(togglePinActiveTab:), @"")];
   [menu addItem:CreateMenuItem(@"Move Tab to New Window",
                                @selector(moveActiveTabToNewWindow:), @"")];
+
+  [menu addItem:[NSMenuItem separatorItem]];
+  NSMenuItem* downloads_item =
+      CreateMenuItem(@"Downloads", @selector(showDownloads:), @"l");
+  downloads_item.keyEquivalentModifierMask =
+      NSEventModifierFlagCommand | NSEventModifierFlagOption;
+  [menu addItem:downloads_item];
 
   [menu addItem:[NSMenuItem separatorItem]];
   [menu addItem:CreateMenuItem(@"Minimize", @selector(performMiniaturize:),

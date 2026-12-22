@@ -13,6 +13,7 @@
 #include "traceshield/adblock/clean_adblock_manager.h"
 #include "traceshield/browser/clean_browser_context.h"
 #include "traceshield/browser/clean_browser_main_parts.h"
+#include "traceshield/browser/clean_download_manager_delegate.h"
 #include "traceshield/browser/clean_storage_encryption.h"
 #include "traceshield/browser/clean_webauthn_mac.h"
 #include "traceshield/browser/clean_window.h"
@@ -134,6 +135,18 @@ CleanContentBrowserClient::off_the_record_browser_context() {
   return browser_main_parts_
              ? browser_main_parts_->off_the_record_browser_context()
              : nullptr;
+}
+
+CleanBrowserContext*
+CleanContentBrowserClient::existing_off_the_record_browser_context() {
+  return browser_main_parts_
+             ? browser_main_parts_->existing_off_the_record_browser_context()
+             : nullptr;
+}
+
+download::QuarantineConnectionCallback
+CleanContentBrowserClient::GetQuarantineConnectionCallback() {
+  return CleanDownloadManagerDelegate::CreateQuarantineConnectionCallback();
 }
 
 void CleanContentBrowserClient::MaybeDestroyOffTheRecordContext() {

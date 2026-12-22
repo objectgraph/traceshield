@@ -9,7 +9,9 @@
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/no_destructor.h"
+#include "base/strings/string_util.h"
 #include "base/values.h"
+#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
 #include "traceshield/app/paths_mac.h"
 
 namespace clean_engine {
@@ -212,6 +214,21 @@ void CleanSitePermissions::SetDecision(const url::Origin& origin,
   }
 }
 
+// static
+std::string CleanSitePermissions::SiteKeyForHost(std::string_view raw_host) {
+  std::string host(raw_host);
+  while (!host.empty() && host.front() == '.') {
+    host.erase(host.begin());
+  }
+  host = base::ToLowerASCII(host);
+  if (host.empty()) {
+    return {};
+  }
+  std::string domain = net::registry_controlled_domains::GetDomainAndRegistry(
+      host, net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES);
+  return domain.empty() ? host : domain;
+}
+
 void CleanSitePermissions::ClearForHost(const std::string& host,
                                         bool off_the_record) {
   if (host.empty()) {
@@ -222,6 +239,32 @@ void CleanSitePermissions::ClearForHost(const std::string& host,
     for (auto it = map.begin(); it != map.end();) {
       GURL u(it->first);
       if (u.is_valid() && u.host() == host) {
+        it = map.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  };
+  if (off_the_record) {
+    erase_matching(incognito_);
+    return;
+  }
+  erase_matching(session_);
+  erase_matching(persistent_);
+  SaveLocked();
+}
+
+void CleanSitePermissions::ClearForSite(const std::string& host_or_site,
+                                        bool off_the_record) {
+  const std::string target = SiteKeyForHost(host_or_site);
+  if (target.empty()) {
+    return;
+  }
+  base::AutoLock auto_lock(lock_);
+  auto erase_matching = [&target](std::map<std::string, Entry>& map) {
+    for (auto it = map.begin(); it != map.end();) {
+      GURL u(it->first);
+      if (u.is_valid() && SiteKeyForHost(u.host()) == target) {
         it = map.erase(it);
       } else {
         ++it;

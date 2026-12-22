@@ -1,7 +1,13 @@
 #include "traceshield/browser/clean_bookmarks.h"
+#include "traceshield/browser/clean_bookmarks_manager_mac.h"
 #include "traceshield/browser/clean_browser_context.h"
 #include "traceshield/browser/clean_content_browser_client.h"
+#include "traceshield/browser/clean_download_manager_delegate.h"
+#include "traceshield/browser/clean_downloads_ui_mac.h"
 #include "traceshield/browser/clean_pdf_view_mac.h"
+#include "traceshield/browser/clean_settings.h"
+#include "traceshield/browser/clean_settings_mac.h"
+#include "traceshield/browser/clean_storage_inspector_mac.h"
 #include "traceshield/browser/clean_window.h"
 
 #import <Cocoa/Cocoa.h>
@@ -17,13 +23,20 @@
 #import "base/apple/foundation_util.h"
 #include "base/check_op.h"
 #include "base/memory/raw_ptr.h"
+#include "base/strings/string_util.h"
 #include "base/strings/sys_string_conversions.h"
+#include "components/download/public/common/download_url_parameters.h"
 #include "components/input/native_web_keyboard_event.h"
 #include "content/public/browser/context_menu_params.h"
+#include "content/public/browser/download_manager.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/common/referrer.h"
+#include "net/base/filename_util.h"
+#include "net/traffic_annotation/network_traffic_annotation.h"
+#include "services/network/public/mojom/referrer_policy.mojom-shared.h"
 #include "skia/ext/skia_utils_mac.h"
 #include "third_party/blink/public/common/context_menu_data/edit_flags.h"
 #include "ui/display/screen.h"
@@ -55,7 +68,7 @@
 
 - (void)loadView {
   constexpr CGFloat kWidth = 340;
-  constexpr CGFloat kHeight = 420;
+  constexpr CGFloat kHeight = 456;
   NSView* root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, kWidth, kHeight)];
 
   NSTextField* title = [NSTextField labelWithString:@"TraceShield"];
@@ -133,7 +146,7 @@
   [root addSubview:logHeader];
 
   NSScrollView* scroll =
-      [[NSScrollView alloc] initWithFrame:NSMakeRect(16, 52, kWidth - 32, kHeight - 312)];
+      [[NSScrollView alloc] initWithFrame:NSMakeRect(16, 86, kWidth - 32, kHeight - 346)];
   scroll.hasVerticalScroller = YES;
   scroll.borderType = NSBezelBorder;
 
@@ -144,6 +157,15 @@
   _logView.textContainerInset = NSMakeSize(4, 4);
   scroll.documentView = _logView;
   [root addSubview:scroll];
+
+  NSButton* inspectBtn =
+      [[NSButton alloc] initWithFrame:NSMakeRect(16, 48, kWidth - 32, 26)];
+  inspectBtn.bezelStyle = NSBezelStyleRounded;
+  inspectBtn.title = @"Inspect Cookies & Storage…";
+  inspectBtn.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
+  inspectBtn.target = self;
+  inspectBtn.action = @selector(inspectStorageClicked:);
+  [root addSubview:inspectBtn];
 
   _clearSiteBtn = [[NSButton alloc] initWithFrame:NSMakeRect(16, 14, 148, 26)];
   _clearSiteBtn.bezelStyle = NSBezelStyleRounded;
@@ -235,6 +257,13 @@
   }
 }
 
+- (void)inspectStorageClicked:(id)sender {
+  if (_owner) {
+    clean_engine::ShowStorageInspectorWindow(_owner->browser_context(),
+                                             _owner->CurrentHost());
+  }
+}
+
 - (void)clearSiteDataClicked:(id)sender {
   if (_owner) {
     _owner->ClearCurrentSiteData();
@@ -252,6 +281,8 @@
 @property(readonly) NSWindow* window;
 @property(strong) NSPopover* shieldPopover;
 @property(strong) CleanShieldPopoverController* shieldController;
+@property(strong) NSPopover* downloadsPopover;
+@property(strong) NSViewController* downloadsController;
 @property(weak) NSTextField* findField;
 - (instancetype)initWithWindow:(clean_engine::CleanWindow*)owner
                       nsWindow:(NSWindow*)window;
@@ -263,11 +294,25 @@
 - (void)findCloseClicked:(id)sender;
 - (void)autocompleteRowClicked:(id)sender;
 - (void)toggleShieldPopover:(id)sender;
+- (void)toggleDownloadsPopover:(id)sender;
 - (void)toggleBookmarkClicked:(id)sender;
 - (void)bookmarkItemClicked:(id)sender;
+- (void)bookmarkFolderClicked:(id)sender;
+- (void)bookmarksOverflowClicked:(id)sender;
+- (void)openAllInFolderClicked:(id)sender;
 - (void)openBookmarkInNewTabClicked:(id)sender;
+- (void)openBookmarkInIncognitoClicked:(id)sender;
 - (void)copyBookmarkLinkClicked:(id)sender;
+- (void)editBookmarkClicked:(id)sender;
+- (void)moveBookmarkToFolderClicked:(id)sender;
 - (void)removeBookmarkClicked:(id)sender;
+- (void)addCurrentPageToFolderClicked:(id)sender;
+- (void)renameBookmarkFolderClicked:(id)sender;
+- (void)deleteBookmarkFolderClicked:(id)sender;
+- (void)addBookmarkFromBarClicked:(id)sender;
+- (void)newBookmarkFolderFromBarClicked:(id)sender;
+- (void)manageBookmarksFromBarClicked:(id)sender;
+- (void)hideBookmarksBarClicked:(id)sender;
 - (void)selectTabClicked:(id)sender;
 - (void)closeTabClicked:(id)sender;
 - (void)togglePinTabClicked:(id)sender;
@@ -517,6 +562,8 @@ std::optional<size_t> TabIndexAtBarX(CleanWindow* win,
 @synthesize window = _window;
 @synthesize shieldPopover = _shieldPopover;
 @synthesize shieldController = _shieldController;
+@synthesize downloadsPopover = _downloadsPopover;
+@synthesize downloadsController = _downloadsController;
 @synthesize findField = _findField;
 
 - (instancetype)initWithWindow:(clean_engine::CleanWindow*)owner
@@ -667,6 +714,11 @@ std::optional<size_t> TabIndexAtBarX(CleanWindow* win,
   }
   _shieldPopover = nil;
   _shieldController = nil;
+  if (_downloadsPopover.shown) {
+    [_downloadsPopover close];
+  }
+  _downloadsPopover = nil;
+  _downloadsController = nil;
   _owner = nullptr;
   NSWindow* win = _window;
   _window = nil;
@@ -687,6 +739,11 @@ std::optional<size_t> TabIndexAtBarX(CleanWindow* win,
   }
   _shieldPopover = nil;
   _shieldController = nil;
+  if (_downloadsPopover.shown) {
+    [_downloadsPopover close];
+  }
+  _downloadsPopover = nil;
+  _downloadsController = nil;
   _window.delegate = nil;
   _window = nil;
   _owner.ClearAndDelete();
@@ -699,6 +756,18 @@ std::optional<size_t> TabIndexAtBarX(CleanWindow* win,
     clean_engine::LayoutMacChrome(_owner.get());
     clean_engine::RebuildMacTabStrip(_owner.get());
     clean_engine::RebuildMacBookmarksBar(_owner.get());
+  }
+}
+
+- (void)windowDidBecomeMain:(NSNotification*)notification {
+  if (_owner) {
+    clean_engine::CleanWindow::RecordFocusedWindow(_owner.get());
+  }
+}
+
+- (void)windowDidBecomeKey:(NSNotification*)notification {
+  if (_owner) {
+    clean_engine::CleanWindow::RecordFocusedWindow(_owner.get());
   }
 }
 
@@ -1008,10 +1077,138 @@ std::optional<size_t> TabIndexAtBarX(CleanWindow* win,
   _owner->OpenBookmark(static_cast<size_t>(idx), new_tab);
 }
 
+- (void)bookmarkFolderClicked:(id)sender {
+  NSButton* btn = [sender isKindOfClass:[NSButton class]] ? sender : nil;
+  if (!btn || !_owner) {
+    return;
+  }
+  auto* store = clean_engine::CleanBookmarksStore::Get();
+  const auto& folders = store->folders();
+  const NSInteger fidx = btn.tag;
+  if (fidx < 0 || static_cast<size_t>(fidx) >= folders.size()) {
+    return;
+  }
+  const std::string& folder = folders[static_cast<size_t>(fidx)];
+  const auto& items = store->items();
+
+  NSMenu* menu = [[NSMenu alloc] initWithTitle:base::SysUTF8ToNSString(folder)];
+  size_t count = 0;
+  for (size_t i = 0; i < items.size(); ++i) {
+    if (items[i].folder != folder) {
+      continue;
+    }
+    ++count;
+    NSString* title = base::SysUTF16ToNSString(items[i].title);
+    NSMenuItem* mi = [[NSMenuItem alloc] initWithTitle:title
+                                                action:@selector(bookmarkItemClicked:)
+                                         keyEquivalent:@""];
+    mi.target = self;
+    mi.tag = static_cast<NSInteger>(i);
+    mi.toolTip = base::SysUTF8ToNSString(items[i].url.spec());
+    [menu addItem:mi];
+  }
+  if (count == 0) {
+    NSMenuItem* empty = [[NSMenuItem alloc] initWithTitle:@"(Empty Folder)"
+                                                   action:nil
+                                            keyEquivalent:@""];
+    empty.enabled = NO;
+    [menu addItem:empty];
+  } else if (count >= 2) {
+    [menu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem* openAll = [[NSMenuItem alloc]
+        initWithTitle:[NSString stringWithFormat:@"Open All (%zu) in New Tabs",
+                                                 count]
+               action:@selector(openAllInFolderClicked:)
+        keyEquivalent:@""];
+    openAll.target = self;
+    openAll.representedObject = base::SysUTF8ToNSString(folder);
+    [menu addItem:openAll];
+  }
+
+  [menu addItem:[NSMenuItem separatorItem]];
+  NSMenuItem* addHere = [[NSMenuItem alloc]
+      initWithTitle:@"Add Current Page Here"
+             action:@selector(addCurrentPageToFolderClicked:)
+      keyEquivalent:@""];
+  addHere.target = self;
+  addHere.representedObject = base::SysUTF8ToNSString(folder);
+  [menu addItem:addHere];
+
+  NSPoint loc = btn.isFlipped
+                    ? NSMakePoint(0, NSHeight(btn.bounds) + 3.0)
+                    : NSMakePoint(0, -3.0);
+  [menu popUpMenuPositioningItem:nil atLocation:loc inView:btn];
+}
+
+- (void)bookmarksOverflowClicked:(id)sender {
+  NSButton* btn = [sender isKindOfClass:[NSButton class]] ? sender : nil;
+  if (!btn || !_owner) {
+    return;
+  }
+  NSMenu* menu = btn.menu;
+  if (!menu) {
+    return;
+  }
+  NSPoint loc = btn.isFlipped
+                    ? NSMakePoint(0, NSHeight(btn.bounds) + 3.0)
+                    : NSMakePoint(0, -3.0);
+  [menu popUpMenuPositioningItem:nil atLocation:loc inView:btn];
+}
+
+- (void)openAllInFolderClicked:(id)sender {
+  if (!_owner) {
+    return;
+  }
+  NSString* folderNS = [sender representedObject];
+  const std::string folder = base::SysNSStringToUTF8(folderNS ?: @"");
+  if (folder.empty()) {
+    return;
+  }
+  const auto& items = clean_engine::CleanBookmarksStore::Get()->items();
+  std::vector<size_t> indices;
+  for (size_t i = 0; i < items.size(); ++i) {
+    if (items[i].folder == folder) {
+      indices.push_back(i);
+    }
+  }
+  if (indices.empty()) {
+    return;
+  }
+  if (indices.size() >= 15) {
+    NSAlert* alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleInformational;
+    alert.messageText = [NSString
+        stringWithFormat:@"Open %zu tabs from \"%@\"?", indices.size(),
+                         folderNS];
+    alert.informativeText =
+        @"Opening many tabs at once can use significant memory.";
+    [alert addButtonWithTitle:@"Open Tabs"];
+    [alert addButtonWithTitle:@"Cancel"];
+    if ([alert runModal] != NSAlertFirstButtonReturn) {
+      return;
+    }
+  }
+  for (size_t idx : indices) {
+    _owner->OpenBookmark(idx, /*new_tab=*/true);
+  }
+}
+
 - (void)openBookmarkInNewTabClicked:(id)sender {
   NSInteger idx = [sender tag];
   if (idx >= 0 && _owner) {
     _owner->OpenBookmark(static_cast<size_t>(idx), /*new_tab=*/true);
+  }
+}
+
+- (void)openBookmarkInIncognitoClicked:(id)sender {
+  NSInteger idx = [sender tag];
+  const auto& items = clean_engine::CleanBookmarksStore::Get()->items();
+  auto* client = clean_engine::CleanContentBrowserClient::Get();
+  if (idx >= 0 && static_cast<size_t>(idx) < items.size() && client &&
+      client->off_the_record_browser_context()) {
+    clean_engine::CleanWindow::CreateNewWindow(
+        client->off_the_record_browser_context(),
+        items[static_cast<size_t>(idx)].url, nullptr, gfx::Size());
   }
 }
 
@@ -1026,10 +1223,377 @@ std::optional<size_t> TabIndexAtBarX(CleanWindow* win,
   }
 }
 
+- (void)populateBookmarkFolderPopup:(NSPopUpButton*)popup
+                     selectedFolder:(const std::string&)selectedFolder {
+  [popup removeAllItems];
+  NSMenu* menu = popup.menu;
+  NSMenuItem* barItem = [[NSMenuItem alloc] initWithTitle:@"Bookmarks Bar"
+                                                   action:nil
+                                            keyEquivalent:@""];
+  barItem.representedObject = @"";
+  [menu addItem:barItem];
+  const auto& folders = clean_engine::CleanBookmarksStore::Get()->folders();
+  NSInteger selectIdx = 0;
+  for (size_t i = 0; i < folders.size(); ++i) {
+    NSString* nsF = base::SysUTF8ToNSString(folders[i]);
+    if (!nsF || nsF.length == 0) {
+      continue;
+    }
+    NSMenuItem* fi = [[NSMenuItem alloc] initWithTitle:nsF
+                                                action:nil
+                                         keyEquivalent:@""];
+    fi.representedObject = nsF;
+    [menu addItem:fi];
+    if (folders[i] == selectedFolder) {
+      selectIdx = menu.numberOfItems - 1;
+    }
+  }
+  [popup selectItemAtIndex:selectIdx];
+}
+
+- (GURL)normalizeBookmarkBarURL:(NSString*)rawNS {
+  std::string raw = base::SysNSStringToUTF8(rawNS ?: @"");
+  std::string trimmed;
+  base::TrimWhitespaceASCII(raw, base::TRIM_ALL, &trimmed);
+  if (trimmed.empty()) {
+    return GURL();
+  }
+  GURL url(trimmed);
+  if (!url.has_scheme()) {
+    if (base::StartsWith(trimmed, "localhost") ||
+        base::StartsWith(trimmed, "127.0.0.1") ||
+        base::StartsWith(trimmed, "[::1]")) {
+      url = GURL("http://" + trimmed);
+    } else {
+      url = GURL("https://" + trimmed);
+    }
+  }
+  return url;
+}
+
+- (void)editBookmarkClicked:(id)sender {
+  if (!_owner || !_window) {
+    return;
+  }
+  NSInteger idx = [sender tag];
+  auto* store = clean_engine::CleanBookmarksStore::Get();
+  const auto& items = store->items();
+  if (idx < 0 || static_cast<size_t>(idx) >= items.size()) {
+    return;
+  }
+  const auto& item = items[static_cast<size_t>(idx)];
+  const GURL originalURL = item.url;
+
+  NSAlert* alert = [[NSAlert alloc] init];
+  alert.messageText = @"Edit Bookmark";
+  alert.informativeText = @"Update the bookmark title, URL, or folder.";
+  [alert addButtonWithTitle:@"Save"];
+  [alert addButtonWithTitle:@"Cancel"];
+
+  NSView* acc = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 380, 98)];
+  NSTextField* tLabel = [NSTextField labelWithString:@"Title:"];
+  tLabel.frame = NSMakeRect(0, 74, 48, 18);
+  [acc addSubview:tLabel];
+
+  NSTextField* tField =
+      [[NSTextField alloc] initWithFrame:NSMakeRect(52, 70, 328, 24)];
+  tField.stringValue = base::SysUTF16ToNSString(item.title);
+  [acc addSubview:tField];
+
+  NSTextField* uLabel = [NSTextField labelWithString:@"URL:"];
+  uLabel.frame = NSMakeRect(0, 42, 48, 18);
+  [acc addSubview:uLabel];
+
+  NSTextField* uField =
+      [[NSTextField alloc] initWithFrame:NSMakeRect(52, 38, 328, 24)];
+  uField.font =
+      [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
+  uField.stringValue = base::SysUTF8ToNSString(item.url.spec());
+  [acc addSubview:uField];
+
+  NSTextField* fLabel = [NSTextField labelWithString:@"Folder:"];
+  fLabel.frame = NSMakeRect(0, 10, 48, 18);
+  [acc addSubview:fLabel];
+
+  NSPopUpButton* fPopup =
+      [[NSPopUpButton alloc] initWithFrame:NSMakeRect(50, 4, 330, 26)
+                                 pullsDown:NO];
+  [self populateBookmarkFolderPopup:fPopup selectedFolder:item.folder];
+  [acc addSubview:fPopup];
+
+  alert.accessoryView = acc;
+  [alert layout];
+  alert.window.initialFirstResponder = tField;
+
+  __weak CleanWindowDelegate* weakSelf = self;
+  [alert beginSheetModalForWindow:_window
+                completionHandler:^(NSModalResponse resp) {
+                  CleanWindowDelegate* strongSelf = weakSelf;
+                  if (resp != NSAlertFirstButtonReturn || !strongSelf) {
+                    return;
+                  }
+                  GURL newURL =
+                      [strongSelf normalizeBookmarkBarURL:uField.stringValue];
+                  if (!newURL.is_valid() ||
+                      !(newURL.SchemeIs("https") || newURL.SchemeIs("http") ||
+                        newURL.SchemeIs("file"))) {
+                    NSBeep();
+                    return;
+                  }
+                  auto* s = clean_engine::CleanBookmarksStore::Get();
+                  const auto& curItems = s->items();
+                  size_t currentIdx = curItems.size();
+                  for (size_t i = 0; i < curItems.size(); ++i) {
+                    if (curItems[i].url == originalURL) {
+                      currentIdx = i;
+                      break;
+                    }
+                  }
+                  if (currentIdx >= curItems.size()) {
+                    return;
+                  }
+                  std::u16string newTitle =
+                      base::SysNSStringToUTF16(tField.stringValue ?: @"");
+                  NSString* rep = fPopup.selectedItem.representedObject;
+                  std::string newFolder = base::SysNSStringToUTF8(rep ?: @"");
+                  if (!s->UpdateBookmarkAt(currentIdx, newTitle, newURL,
+                                           newFolder)) {
+                    NSBeep();
+                  }
+                }];
+}
+
+- (void)moveBookmarkToFolderClicked:(id)sender {
+  NSInteger idx = [sender tag];
+  NSString* folderNS = [sender representedObject];
+  if (idx < 0) {
+    return;
+  }
+  clean_engine::CleanBookmarksStore::Get()->SetBookmarkFolder(
+      static_cast<size_t>(idx), base::SysNSStringToUTF8(folderNS ?: @""));
+}
+
 - (void)removeBookmarkClicked:(id)sender {
   NSInteger idx = [sender tag];
   if (idx >= 0 && _owner) {
     _owner->RemoveBookmark(static_cast<size_t>(idx));
+  }
+}
+
+- (void)addCurrentPageToFolderClicked:(id)sender {
+  if (!_owner || !_owner->web_contents()) {
+    return;
+  }
+  NSString* folderNS = [sender representedObject];
+  const std::string folder = base::SysNSStringToUTF8(folderNS ?: @"");
+  const GURL url = _owner->web_contents()->GetVisibleURL();
+  if (!url.is_valid() ||
+      !(url.SchemeIs("https") || url.SchemeIs("http") || url.SchemeIs("file"))) {
+    NSBeep();
+    return;
+  }
+  clean_engine::CleanBookmarksStore::Get()->AddBookmark(
+      _owner->web_contents()->GetTitle(), url, folder);
+}
+
+- (void)renameBookmarkFolderClicked:(id)sender {
+  if (!_window) {
+    return;
+  }
+  NSString* oldNS = [sender representedObject];
+  const std::string oldName = base::SysNSStringToUTF8(oldNS ?: @"");
+  if (oldName.empty()) {
+    return;
+  }
+  NSAlert* alert = [[NSAlert alloc] init];
+  alert.messageText = @"Rename Folder";
+  alert.informativeText = @"Enter a new name for this bookmark folder.";
+  [alert addButtonWithTitle:@"Rename"];
+  [alert addButtonWithTitle:@"Cancel"];
+
+  NSTextField* nameField =
+      [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 280, 24)];
+  nameField.stringValue = oldNS;
+  alert.accessoryView = nameField;
+  [alert layout];
+  alert.window.initialFirstResponder = nameField;
+
+  [alert beginSheetModalForWindow:_window
+                completionHandler:^(NSModalResponse resp) {
+                  if (resp != NSAlertFirstButtonReturn) {
+                    return;
+                  }
+                  std::string newName =
+                      base::SysNSStringToUTF8(nameField.stringValue ?: @"");
+                  if (!clean_engine::CleanBookmarksStore::Get()->RenameFolder(
+                          oldName, newName)) {
+                    NSBeep();
+                  }
+                }];
+}
+
+- (void)deleteBookmarkFolderClicked:(id)sender {
+  if (!_window) {
+    return;
+  }
+  NSString* folderNS = [sender representedObject];
+  const std::string folder = base::SysNSStringToUTF8(folderNS ?: @"");
+  if (folder.empty()) {
+    return;
+  }
+  size_t count = 0;
+  for (const auto& it : clean_engine::CleanBookmarksStore::Get()->items()) {
+    if (it.folder == folder) {
+      ++count;
+    }
+  }
+  if (count == 0) {
+    clean_engine::CleanBookmarksStore::Get()->DeleteFolder(folder, false);
+    return;
+  }
+  NSAlert* alert = [[NSAlert alloc] init];
+  alert.alertStyle = NSAlertStyleWarning;
+  alert.messageText =
+      [NSString stringWithFormat:@"Delete folder \"%@\"?", folderNS];
+  alert.informativeText = [NSString
+      stringWithFormat:@"This folder contains %zu bookmark%s. Move them to "
+                       @"the Bookmarks Bar or delete them too?",
+                       count, count == 1 ? "" : "s"];
+  [alert addButtonWithTitle:@"Move to Bookmarks Bar"];
+  [alert addButtonWithTitle:@"Delete Bookmarks Too"];
+  [alert addButtonWithTitle:@"Cancel"];
+  [alert beginSheetModalForWindow:_window
+                completionHandler:^(NSModalResponse resp) {
+                  if (resp == NSAlertFirstButtonReturn) {
+                    clean_engine::CleanBookmarksStore::Get()->DeleteFolder(
+                        folder, /*delete_bookmarks=*/false);
+                  } else if (resp == NSAlertSecondButtonReturn) {
+                    clean_engine::CleanBookmarksStore::Get()->DeleteFolder(
+                        folder, /*delete_bookmarks=*/true);
+                  }
+                }];
+}
+
+- (void)addBookmarkFromBarClicked:(id)sender {
+  if (!_owner || !_window) {
+    return;
+  }
+  NSString* defaultTitle = @"";
+  NSString* defaultURL = @"";
+  if (content::WebContents* wc = _owner->web_contents()) {
+    const GURL u = wc->GetVisibleURL();
+    if (u.is_valid() &&
+        (u.SchemeIs("https") || u.SchemeIs("http") || u.SchemeIs("file"))) {
+      defaultTitle = base::SysUTF16ToNSString(wc->GetTitle());
+      defaultURL = base::SysUTF8ToNSString(u.spec());
+    }
+  }
+
+  NSAlert* alert = [[NSAlert alloc] init];
+  alert.messageText = @"Add Bookmark";
+  alert.informativeText = @"Enter a title, URL, and folder.";
+  [alert addButtonWithTitle:@"Add"];
+  [alert addButtonWithTitle:@"Cancel"];
+
+  NSView* acc = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 380, 98)];
+  NSTextField* tLabel = [NSTextField labelWithString:@"Title:"];
+  tLabel.frame = NSMakeRect(0, 74, 48, 18);
+  [acc addSubview:tLabel];
+
+  NSTextField* tField =
+      [[NSTextField alloc] initWithFrame:NSMakeRect(52, 70, 328, 24)];
+  tField.stringValue = defaultTitle;
+  tField.placeholderString = @"Site title";
+  [acc addSubview:tField];
+
+  NSTextField* uLabel = [NSTextField labelWithString:@"URL:"];
+  uLabel.frame = NSMakeRect(0, 42, 48, 18);
+  [acc addSubview:uLabel];
+
+  NSTextField* uField =
+      [[NSTextField alloc] initWithFrame:NSMakeRect(52, 38, 328, 24)];
+  uField.font =
+      [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
+  uField.stringValue = defaultURL;
+  uField.placeholderString = @"https://example.com";
+  [acc addSubview:uField];
+
+  NSTextField* fLabel = [NSTextField labelWithString:@"Folder:"];
+  fLabel.frame = NSMakeRect(0, 10, 48, 18);
+  [acc addSubview:fLabel];
+
+  NSPopUpButton* fPopup =
+      [[NSPopUpButton alloc] initWithFrame:NSMakeRect(50, 4, 330, 26)
+                                 pullsDown:NO];
+  [self populateBookmarkFolderPopup:fPopup selectedFolder:""];
+  [acc addSubview:fPopup];
+
+  alert.accessoryView = acc;
+  [alert layout];
+  alert.window.initialFirstResponder = tField;
+
+  __weak CleanWindowDelegate* weakSelf = self;
+  [alert beginSheetModalForWindow:_window
+                completionHandler:^(NSModalResponse resp) {
+                  CleanWindowDelegate* strongSelf = weakSelf;
+                  if (resp != NSAlertFirstButtonReturn || !strongSelf) {
+                    return;
+                  }
+                  GURL url =
+                      [strongSelf normalizeBookmarkBarURL:uField.stringValue];
+                  if (!url.is_valid() ||
+                      !(url.SchemeIs("https") || url.SchemeIs("http") ||
+                        url.SchemeIs("file"))) {
+                    NSBeep();
+                    return;
+                  }
+                  std::u16string title =
+                      base::SysNSStringToUTF16(tField.stringValue ?: @"");
+                  NSString* rep = fPopup.selectedItem.representedObject;
+                  std::string folder = base::SysNSStringToUTF8(rep ?: @"");
+                  clean_engine::CleanBookmarksStore::Get()->AddBookmark(
+                      title, url, folder);
+                }];
+}
+
+- (void)newBookmarkFolderFromBarClicked:(id)sender {
+  if (!_window) {
+    return;
+  }
+  NSAlert* alert = [[NSAlert alloc] init];
+  alert.messageText = @"New Bookmark Folder";
+  alert.informativeText = @"Enter a name for the new folder.";
+  [alert addButtonWithTitle:@"Create"];
+  [alert addButtonWithTitle:@"Cancel"];
+
+  NSTextField* nameField =
+      [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 280, 24)];
+  nameField.placeholderString = @"e.g. Work, Finance, News";
+  alert.accessoryView = nameField;
+  [alert layout];
+  alert.window.initialFirstResponder = nameField;
+
+  [alert beginSheetModalForWindow:_window
+                completionHandler:^(NSModalResponse resp) {
+                  if (resp != NSAlertFirstButtonReturn) {
+                    return;
+                  }
+                  std::string name =
+                      base::SysNSStringToUTF8(nameField.stringValue ?: @"");
+                  if (!clean_engine::CleanBookmarksStore::Get()->CreateFolder(
+                          name)) {
+                    NSBeep();
+                  }
+                }];
+}
+
+- (void)manageBookmarksFromBarClicked:(id)sender {
+  clean_engine::ShowBookmarksManagerWindow(_owner.get());
+}
+
+- (void)hideBookmarksBarClicked:(id)sender {
+  if (_owner) {
+    _owner->ToggleBookmarksBar();
   }
 }
 
@@ -1072,6 +1636,28 @@ std::optional<size_t> TabIndexAtBarX(CleanWindow* win,
   }
 }
 
+- (void)toggleDownloadsPopover:(id)sender {
+  if (!_owner || !_owner->browser_context()) {
+    return;
+  }
+  if (!_downloadsPopover) {
+    _downloadsController = clean_engine::CreateDownloadsPopoverController(
+        _owner->browser_context());
+    _downloadsPopover = [[NSPopover alloc] init];
+    _downloadsPopover.contentViewController = _downloadsController;
+    _downloadsPopover.behavior = NSPopoverBehaviorTransient;
+  }
+  if (_downloadsPopover.shown) {
+    [_downloadsPopover close];
+  } else {
+    clean_engine::RefreshDownloadsPopoverController(_downloadsController);
+    NSView* anchor = base::apple::ObjCCastStrict<NSView>(sender);
+    [_downloadsPopover showRelativeToRect:anchor.bounds
+                                   ofView:anchor
+                            preferredEdge:NSRectEdgeMinY];
+  }
+}
+
 @end
 
 @interface CleanPageContextMenuHandler : NSObject
@@ -1081,6 +1667,8 @@ std::optional<size_t> TabIndexAtBarX(CleanWindow* win,
                        linkURL:(const GURL&)link_url
                         srcURL:(const GURL&)src_url
                        pageURL:(const GURL&)page_url
+                   referrerURL:(const GURL&)referrer_url
+                referrerPolicy:(network::mojom::ReferrerPolicy)referrer_policy
                              x:(int)x
                              y:(int)y;
 @end
@@ -1092,6 +1680,8 @@ std::optional<size_t> TabIndexAtBarX(CleanWindow* win,
   GURL _linkURL;
   GURL _srcURL;
   GURL _pageURL;
+  GURL _referrerURL;
+  network::mojom::ReferrerPolicy _referrerPolicy;
   int _x;
   int _y;
 }
@@ -1102,6 +1692,8 @@ std::optional<size_t> TabIndexAtBarX(CleanWindow* win,
                        linkURL:(const GURL&)link_url
                         srcURL:(const GURL&)src_url
                        pageURL:(const GURL&)page_url
+                   referrerURL:(const GURL&)referrer_url
+                referrerPolicy:(network::mojom::ReferrerPolicy)referrer_policy
                              x:(int)x
                              y:(int)y {
   if ((self = [super init])) {
@@ -1111,6 +1703,8 @@ std::optional<size_t> TabIndexAtBarX(CleanWindow* win,
     _linkURL = link_url;
     _srcURL = src_url;
     _pageURL = page_url;
+    _referrerURL = referrer_url;
+    _referrerPolicy = referrer_policy;
     _x = x;
     _y = y;
   }
@@ -1145,6 +1739,95 @@ std::optional<size_t> TabIndexAtBarX(CleanWindow* win,
   }
 }
 
+- (void)saveURLWithPanel:(const GURL&)targetURL {
+  if (!targetURL.is_valid() || !targetURL.SchemeIsHTTPOrHTTPS() || !_owner ||
+      !_wc) {
+    return;
+  }
+  content::BrowserContext* ctx = _owner->browser_context();
+  if (!ctx || ctx->ShutdownStarted()) {
+    return;
+  }
+  base::FilePath suggestedName = net::GenerateFileName(
+      targetURL, std::string(), std::string(), std::string(), std::string(),
+      "download")
+                                     .BaseName();
+  base::FilePath downloadsDir =
+      clean_engine::CleanDownloadManagerDelegate::GetDefaultDownloadsDirectory(
+          ctx);
+  base::FilePath suggestedPath = downloadsDir.Append(suggestedName);
+
+  // Sanitize referrer respecting the page's referrer policy and capping
+  // cross-origin leakage at strict-origin-when-cross-origin.
+  network::mojom::ReferrerPolicy effectivePolicy = _referrerPolicy;
+  if (effectivePolicy == network::mojom::ReferrerPolicy::kDefault ||
+      effectivePolicy == network::mojom::ReferrerPolicy::kAlways ||
+      effectivePolicy ==
+          network::mojom::ReferrerPolicy::kNoReferrerWhenDowngrade) {
+    effectivePolicy =
+        network::mojom::ReferrerPolicy::kStrictOriginWhenCrossOrigin;
+  }
+  content::Referrer sanitizedRef = content::Referrer::SanitizeForRequest(
+      targetURL, content::Referrer(_referrerURL, effectivePolicy));
+
+  base::WeakPtr<content::BrowserContext> weakCtx = ctx->GetWeakPtr();
+  content::GlobalRenderFrameHostId rfhId = _rfhId;
+  GURL urlCopy = targetURL;
+  clean_engine::PromptForDownloadSavePath(
+      ctx, _wc.get(), suggestedPath,
+      base::BindOnce(
+          [](base::WeakPtr<content::BrowserContext> wctx,
+             content::GlobalRenderFrameHostId rfh_id,
+             GURL url,
+             content::Referrer ref,
+             const base::FilePath& chosenPath) {
+            if (chosenPath.empty() || !wctx || wctx->ShutdownStarted()) {
+              return;
+            }
+            content::DownloadManager* dm = wctx->GetDownloadManager();
+            if (!dm) {
+              return;
+            }
+            constexpr net::NetworkTrafficAnnotationTag kTag =
+                net::DefineNetworkTrafficAnnotation("traceshield_save_as", R"(
+                  semantics {
+                    sender: "TraceShield Context Menu"
+                    description: "User-initiated Save Link As / Save Image As download."
+                    trigger: "User selects Save Link As or Save Image As from context menu."
+                    data: "None."
+                    destination: WEBSITE
+                  }
+                  policy {
+                    cookies_allowed: YES
+                    cookies_store: "user"
+                    setting: "User-initiated download."
+                    policy_exception_justification: "Direct user action."
+                  })");
+            std::unique_ptr<download::DownloadUrlParameters> params;
+            if (content::RenderFrameHost* rfh =
+                    content::RenderFrameHost::FromID(rfh_id)) {
+              params = rfh->CreateDownloadUrlParameters(url, kTag);
+            } else {
+              params = std::make_unique<download::DownloadUrlParameters>(url,
+                                                                         kTag);
+            }
+            params->set_file_path(chosenPath);
+            if (ref.url.is_valid()) {
+              params->set_referrer(ref.url);
+              params->set_referrer_policy(
+                  content::Referrer::ReferrerPolicyForUrlRequest(ref.policy));
+            } else {
+              params->set_referrer_policy(net::ReferrerPolicy::NO_REFERRER);
+            }
+            dm->DownloadUrl(std::move(params));
+          },
+          weakCtx, rfhId, urlCopy, sanitizedRef));
+}
+
+- (void)saveLinkAs:(id)sender {
+  [self saveURLWithPanel:_linkURL];
+}
+
 - (void)openImageNewTab:(id)sender {
   if (_owner && _srcURL.is_valid()) {
     _owner->AddTab(_srcURL, nullptr, /*select=*/true);
@@ -1162,6 +1845,10 @@ std::optional<size_t> TabIndexAtBarX(CleanWindow* win,
   if (_srcURL.is_valid()) {
     [self copyStringToPasteboard:_srcURL.spec()];
   }
+}
+
+- (void)saveImageAs:(id)sender {
+  [self saveURLWithPanel:_srcURL];
 }
 
 - (void)doUndo:(id)sender {
@@ -1249,6 +1936,7 @@ constexpr CGFloat kChromeHeight = kTabBarHeight + kToolbarHeight;
 constexpr CGFloat kPadding = 6;
 constexpr CGFloat kNavButtonWidth = 32;
 constexpr CGFloat kBookmarkButtonWidth = 28;
+constexpr CGFloat kDownloadsButtonWidth = 28;
 constexpr CGFloat kShieldButtonWidth = 104;
 constexpr CGFloat kControlHeight = 24;
 constexpr CGFloat kMinWindowWidth = 520;
@@ -1273,6 +1961,7 @@ struct MacWindowState {
   NSButton* __weak reload_button = nil;
   NSButton* __weak stop_button = nil;
   NSButton* __weak bookmark_button = nil;
+  NSButton* __weak downloads_button = nil;
   NSButton* __weak shield_button = nil;
   std::map<content::WebContents*, CleanPdfContainerView* __strong> pdf_views;
   bool tab_fullscreen = false;
@@ -1816,12 +2505,47 @@ void RebuildMacBookmarksBar(CleanWindow* win) {
     [sub removeFromSuperview];
   }
 
-  const auto& items = CleanBookmarksStore::Get()->items();
+  auto* store = CleanBookmarksStore::Get();
+  const auto& folders = store->folders();
+  const auto& items = store->items();
   const CGFloat bar_w = NSWidth(bar.bounds);
   const CGFloat pill_h = 20;
   const CGFloat pill_y = (kBookmarksBarHeight - pill_h) / 2.0;
 
-  if (items.empty()) {
+  // Right-click menu on empty space in the Bookmarks Bar.
+  NSMenu* barCtx = [[NSMenu alloc] initWithTitle:@""];
+  NSMenuItem* addBm = [[NSMenuItem alloc]
+      initWithTitle:@"Add Bookmark…"
+             action:@selector(addBookmarkFromBarClicked:)
+      keyEquivalent:@""];
+  addBm.target = state.delegate;
+  [barCtx addItem:addBm];
+
+  NSMenuItem* newFolder = [[NSMenuItem alloc]
+      initWithTitle:@"New Folder…"
+             action:@selector(newBookmarkFolderFromBarClicked:)
+      keyEquivalent:@""];
+  newFolder.target = state.delegate;
+  [barCtx addItem:newFolder];
+
+  [barCtx addItem:[NSMenuItem separatorItem]];
+
+  NSMenuItem* manageBm = [[NSMenuItem alloc]
+      initWithTitle:@"Manage Bookmarks…"
+             action:@selector(manageBookmarksFromBarClicked:)
+      keyEquivalent:@""];
+  manageBm.target = state.delegate;
+  [barCtx addItem:manageBm];
+
+  NSMenuItem* hideBar = [[NSMenuItem alloc]
+      initWithTitle:@"Hide Bookmarks Bar"
+             action:@selector(hideBookmarksBarClicked:)
+      keyEquivalent:@""];
+  hideBar.target = state.delegate;
+  [barCtx addItem:hideBar];
+  bar.menu = barCtx;
+
+  if (items.empty() && folders.empty()) {
     NSTextField* hint = [NSTextField
         labelWithString:@"Press ⌘D or click ★ to bookmark a page"];
     hint.font = [NSFont systemFontOfSize:11];
@@ -1831,15 +2555,157 @@ void RebuildMacBookmarksBar(CleanWindow* win) {
     [bar addSubview:hint];
   } else {
     CGFloat x = kPadding;
+    NSDictionary* regular_attrs =
+        @{NSFontAttributeName : [NSFont systemFontOfSize:11]};
+    NSDictionary* folder_attrs = @{
+      NSFontAttributeName :
+          [NSFont systemFontOfSize:11 weight:NSFontWeightMedium]
+    };
+    constexpr CGFloat kOverflowW = 26.0;
+    const CGFloat max_x_for_items = bar_w - kPadding - kOverflowW - 4.0;
+    bool overflowed = false;
+    NSMenu* overflow_menu = [[NSMenu alloc] initWithTitle:@""];
+
+    auto append_folder_to_overflow = [&](size_t f) {
+      NSString* fname = base::SysUTF8ToNSString(folders[f]);
+      NSMenuItem* fItem =
+          [[NSMenuItem alloc] initWithTitle:fname
+                                     action:nil
+                              keyEquivalent:@""];
+      fItem.image = [NSImage imageWithSystemSymbolName:@"folder.fill"
+                              accessibilityDescription:@"Folder"];
+      NSMenu* sub = [[NSMenu alloc] initWithTitle:fname];
+      size_t cnt = 0;
+      for (size_t i = 0; i < items.size(); ++i) {
+        if (items[i].folder != folders[f]) {
+          continue;
+        }
+        ++cnt;
+        NSMenuItem* mi = [[NSMenuItem alloc]
+            initWithTitle:base::SysUTF16ToNSString(items[i].title)
+                   action:@selector(bookmarkItemClicked:)
+            keyEquivalent:@""];
+        mi.target = state.delegate;
+        mi.tag = static_cast<NSInteger>(i);
+        mi.toolTip = base::SysUTF8ToNSString(items[i].url.spec());
+        [sub addItem:mi];
+      }
+      if (cnt == 0) {
+        NSMenuItem* empty = [[NSMenuItem alloc] initWithTitle:@"(Empty Folder)"
+                                                       action:nil
+                                                keyEquivalent:@""];
+        empty.enabled = NO;
+        [sub addItem:empty];
+      }
+      fItem.submenu = sub;
+      [overflow_menu addItem:fItem];
+    };
+
+    // 1. Folder pills first (click pops open folder menu)
+    for (size_t f = 0; f < folders.size(); ++f) {
+      NSString* fname = base::SysUTF8ToNSString(folders[f]);
+      NSString* padded = [NSString stringWithFormat:@" %@", fname];
+      CGFloat text_w = ceil([padded sizeWithAttributes:folder_attrs].width);
+      CGFloat btn_w = std::clamp<CGFloat>(text_w + 30.0, 56.0, 168.0);
+      if (overflowed || x + btn_w > max_x_for_items) {
+        overflowed = true;
+        append_folder_to_overflow(f);
+        continue;
+      }
+
+      NSButton* btn = [[NSButton alloc]
+          initWithFrame:NSMakeRect(x, pill_y, btn_w, pill_h)];
+      btn.bezelStyle = NSBezelStyleRecessed;
+      btn.showsBorderOnlyWhileMouseInside = YES;
+      btn.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
+      btn.lineBreakMode = NSLineBreakByTruncatingTail;
+      btn.alignment = NSTextAlignmentLeft;
+      btn.image = [NSImage imageWithSystemSymbolName:@"folder.fill"
+                            accessibilityDescription:@"Folder"];
+      btn.imagePosition = NSImageLeading;
+      btn.imageScaling = NSImageScaleProportionallyDown;
+      btn.title = padded;
+      btn.toolTip = [NSString stringWithFormat:@"Folder: %@", fname];
+      btn.tag = static_cast<NSInteger>(f);
+      btn.target = state.delegate;
+      btn.action = @selector(bookmarkFolderClicked:);
+
+      // Right-click menu for folder pills on the Bookmarks Bar.
+      NSMenu* fctx = [[NSMenu alloc] initWithTitle:@""];
+      size_t fcount = 0;
+      for (const auto& it : items) {
+        if (it.folder == folders[f]) {
+          ++fcount;
+        }
+      }
+      if (fcount > 0) {
+        NSMenuItem* openAll = [[NSMenuItem alloc]
+            initWithTitle:[NSString stringWithFormat:@"Open All (%zu) in New Tabs",
+                                                     fcount]
+                   action:@selector(openAllInFolderClicked:)
+            keyEquivalent:@""];
+        openAll.target = state.delegate;
+        openAll.representedObject = fname;
+        [fctx addItem:openAll];
+        [fctx addItem:[NSMenuItem separatorItem]];
+      }
+      NSMenuItem* addPageHere = [[NSMenuItem alloc]
+          initWithTitle:@"Add Current Page Here"
+                 action:@selector(addCurrentPageToFolderClicked:)
+          keyEquivalent:@""];
+      addPageHere.target = state.delegate;
+      addPageHere.representedObject = fname;
+      [fctx addItem:addPageHere];
+
+      NSMenuItem* renameF = [[NSMenuItem alloc]
+          initWithTitle:@"Rename Folder…"
+                 action:@selector(renameBookmarkFolderClicked:)
+          keyEquivalent:@""];
+      renameF.target = state.delegate;
+      renameF.representedObject = fname;
+      [fctx addItem:renameF];
+
+      NSMenuItem* deleteF = [[NSMenuItem alloc]
+          initWithTitle:@"Delete Folder…"
+                 action:@selector(deleteBookmarkFolderClicked:)
+          keyEquivalent:@""];
+      deleteF.target = state.delegate;
+      deleteF.representedObject = fname;
+      [fctx addItem:deleteF];
+
+      [fctx addItem:[NSMenuItem separatorItem]];
+      NSMenuItem* manageF = [[NSMenuItem alloc]
+          initWithTitle:@"Manage Bookmarks…"
+                 action:@selector(manageBookmarksFromBarClicked:)
+          keyEquivalent:@""];
+      manageF.target = state.delegate;
+      [fctx addItem:manageF];
+      btn.menu = fctx;
+
+      [bar addSubview:btn];
+      x += btn_w + 4.0;
+    }
+
+    // 2. Top-level bookmarks (folder == "")
     for (size_t i = 0; i < items.size(); ++i) {
+      if (!items[i].folder.empty()) {
+        continue;
+      }
       NSString* title = base::SysUTF16ToNSString(items[i].title);
       NSString* url_str = base::SysUTF8ToNSString(items[i].url.spec());
-
-      NSDictionary* attrs = @{NSFontAttributeName : [NSFont systemFontOfSize:11]};
-      CGFloat text_w = ceil([title sizeWithAttributes:attrs].width);
-      CGFloat btn_w = std::clamp<CGFloat>(text_w + 30.0, 56.0, 164.0);
-      if (x + btn_w > bar_w - kPadding) {
-        break;
+      NSString* padded = [NSString stringWithFormat:@" %@", title];
+      CGFloat text_w = ceil([padded sizeWithAttributes:regular_attrs].width);
+      CGFloat btn_w = std::clamp<CGFloat>(text_w + 26.0, 56.0, 164.0);
+      if (overflowed || x + btn_w > max_x_for_items) {
+        overflowed = true;
+        NSMenuItem* mi = [[NSMenuItem alloc] initWithTitle:title
+                                                    action:@selector(bookmarkItemClicked:)
+                                             keyEquivalent:@""];
+        mi.target = state.delegate;
+        mi.tag = static_cast<NSInteger>(i);
+        mi.toolTip = url_str;
+        [overflow_menu addItem:mi];
+        continue;
       }
 
       NSButton* btn = [[NSButton alloc]
@@ -1853,7 +2719,7 @@ void RebuildMacBookmarksBar(CleanWindow* win) {
                             accessibilityDescription:@"Bookmark"];
       btn.imagePosition = NSImageLeading;
       btn.imageScaling = NSImageScaleProportionallyDown;
-      btn.title = [NSString stringWithFormat:@" %@", title];
+      btn.title = padded;
       btn.toolTip = [NSString stringWithFormat:@"%@\n%@", title, url_str];
       btn.tag = static_cast<NSInteger>(i);
       btn.target = state.delegate;
@@ -1868,6 +2734,14 @@ void RebuildMacBookmarksBar(CleanWindow* win) {
       open_new.tag = static_cast<NSInteger>(i);
       [ctx addItem:open_new];
 
+      NSMenuItem* open_incog = [[NSMenuItem alloc]
+          initWithTitle:@"Open in Incognito Window"
+                 action:@selector(openBookmarkInIncognitoClicked:)
+          keyEquivalent:@""];
+      open_incog.target = state.delegate;
+      open_incog.tag = static_cast<NSInteger>(i);
+      [ctx addItem:open_incog];
+
       NSMenuItem* copy_link = [[NSMenuItem alloc]
           initWithTitle:@"Copy Link"
                  action:@selector(copyBookmarkLinkClicked:)
@@ -1875,6 +2749,37 @@ void RebuildMacBookmarksBar(CleanWindow* win) {
       copy_link.target = state.delegate;
       copy_link.tag = static_cast<NSInteger>(i);
       [ctx addItem:copy_link];
+
+      [ctx addItem:[NSMenuItem separatorItem]];
+
+      NSMenuItem* edit_item = [[NSMenuItem alloc]
+          initWithTitle:@"Edit Bookmark…"
+                 action:@selector(editBookmarkClicked:)
+          keyEquivalent:@""];
+      edit_item.target = state.delegate;
+      edit_item.tag = static_cast<NSInteger>(i);
+      [ctx addItem:edit_item];
+
+      if (!folders.empty()) {
+        NSMenuItem* move_root = [[NSMenuItem alloc]
+            initWithTitle:@"Move to Folder"
+                   action:nil
+            keyEquivalent:@""];
+        NSMenu* move_sub = [[NSMenu alloc] initWithTitle:@"Move to Folder"];
+        for (const auto& f : folders) {
+          NSString* fn = base::SysUTF8ToNSString(f);
+          NSMenuItem* fi = [[NSMenuItem alloc]
+              initWithTitle:fn
+                     action:@selector(moveBookmarkToFolderClicked:)
+              keyEquivalent:@""];
+          fi.target = state.delegate;
+          fi.tag = static_cast<NSInteger>(i);
+          fi.representedObject = fn;
+          [move_sub addItem:fi];
+        }
+        move_root.submenu = move_sub;
+        [ctx addItem:move_root];
+      }
 
       [ctx addItem:[NSMenuItem separatorItem]];
 
@@ -1889,6 +2794,21 @@ void RebuildMacBookmarksBar(CleanWindow* win) {
       btn.menu = ctx;
       [bar addSubview:btn];
       x += btn_w + 4.0;
+    }
+
+    if (overflowed && overflow_menu.numberOfItems > 0) {
+      NSButton* more = [[NSButton alloc]
+          initWithFrame:NSMakeRect(bar_w - kPadding - kOverflowW, pill_y,
+                                   kOverflowW, pill_h)];
+      more.bezelStyle = NSBezelStyleRecessed;
+      more.showsBorderOnlyWhileMouseInside = YES;
+      more.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
+      more.title = @"»";
+      more.toolTip = @"More Bookmarks";
+      more.menu = overflow_menu;
+      more.target = state.delegate;
+      more.action = @selector(bookmarksOverflowClicked:);
+      [bar addSubview:more];
     }
   }
 
@@ -1917,13 +2837,22 @@ void CleanWindow::PlatformShutdown() {
 }
 
 // static
-CleanWindow* CleanWindow::PlatformActiveWindow() {
+CleanWindow* CleanWindow::PlatformKeyBrowserWindow() {
   NSWindow* key = NSApp.keyWindow;
-  if (!key) {
-    key = NSApp.mainWindow;
-  }
   if (key && [key.delegate isKindOfClass:[CleanWindowDelegate class]]) {
     return static_cast<CleanWindowDelegate*>(key.delegate).owner;
+  }
+  return nullptr;
+}
+
+CleanWindow* CleanWindow::PlatformActiveWindow() {
+  NSWindow* key = NSApp.keyWindow;
+  if (key && [key.delegate isKindOfClass:[CleanWindowDelegate class]]) {
+    return static_cast<CleanWindowDelegate*>(key.delegate).owner;
+  }
+  NSWindow* main = NSApp.mainWindow;
+  if (main && [main.delegate isKindOfClass:[CleanWindowDelegate class]]) {
+    return static_cast<CleanWindowDelegate*>(main.delegate).owner;
   }
   return nullptr;
 }
@@ -2030,6 +2959,17 @@ void CleanWindow::PlatformCreateWindow(const gfx::Size& initial_size) {
       right_x = badge_x - 6;
     }
 
+    // Downloads button right beside Shield / Private badge
+    CGFloat dl_x = right_x - kDownloadsButtonWidth;
+    NSButton* dl_btn = CreateDownloadsToolbarButton(
+        delegate, @selector(toggleDownloadsPopover:));
+    dl_btn.frame =
+        NSMakeRect(dl_x, ctrl_y, kDownloadsButtonWidth, kControlHeight);
+    dl_btn.autoresizingMask = (NSViewMinXMargin | NSViewMinYMargin);
+    [toolbar addSubview:dl_btn];
+    state.downloads_button = dl_btn;
+    right_x = dl_x - 6;
+
     // Bookmark Star button right beside URL field
     CGFloat star_x = right_x - kBookmarkButtonWidth;
     NSButton* star_btn = [[NSButton alloc]
@@ -2056,7 +2996,8 @@ void CleanWindow::PlatformCreateWindow(const gfx::Size& initial_size) {
     url_field.font = [NSFont systemFontOfSize:12];
     url_field.delegate = delegate;
     url_field.cell.sendsActionOnEndEditing = NO;
-    url_field.placeholderString = @"https://... (direct URL only)";
+    url_field.placeholderString = base::SysUTF8ToNSString(
+        CleanSettings::Get()->AddressBarPlaceholder());
     url_field.cell.wraps = NO;
     url_field.cell.scrollable = YES;
     [toolbar addSubview:url_field];
@@ -2166,10 +3107,14 @@ void CleanWindow::PlatformCreateWindow(const gfx::Size& initial_size) {
 
   if (!ShouldHideToolbar()) {
     RebuildMacBookmarksBar(this);
+    PlatformUpdateDownloadsUI();
   }
 
   [window center];
   [window makeKeyAndOrderFront:nil];
+  if (!ShouldHideToolbar()) {
+    [NSApp activateIgnoringOtherApps:YES];
+  }
 }
 
 gfx::Size CleanWindow::PlatformContentSize() const {
@@ -2410,6 +3355,27 @@ void CleanWindow::PlatformUpdateBookmarksUI() {
   }
   LayoutMacChrome(this);
   RebuildMacBookmarksBar(this);
+}
+
+void CleanWindow::PlatformUpdateDownloadsUI() {
+  if (ShouldHideToolbar() || !g_window_map || !g_window_map->contains(this)) {
+    return;
+  }
+  MacWindowState& state = (*g_window_map)[this];
+  if (NSButton* dl_btn = state.downloads_button) {
+    UpdateDownloadsToolbarButton(dl_btn, browser_context_);
+  }
+}
+
+void CleanWindow::PlatformUpdateSettingsUI() {
+  if (ShouldHideToolbar() || !g_window_map || !g_window_map->contains(this)) {
+    return;
+  }
+  MacWindowState& state = (*g_window_map)[this];
+  if (NSTextField* url_field = state.url_field) {
+    url_field.placeholderString = base::SysUTF8ToNSString(
+        CleanSettings::Get()->AddressBarPlaceholder());
+  }
 }
 
 void CleanWindow::PlatformUpdateFindBar(bool visible,
@@ -2711,6 +3677,10 @@ bool CleanWindow::PlatformPreHandleKeyboardEvent(
 
   // Intercept core browser shortcuts BEFORE web page JS can swallow them.
   if (mods == NSEventModifierFlagCommand) {
+    if ([chars isEqualToString:@","]) {
+      ShowSettingsWindow();
+      return true;
+    }
     if ([chars isEqualToString:@"f"]) {
       ShowFindBar();
       return true;
@@ -2763,7 +3733,7 @@ bool CleanWindow::PlatformPreHandleKeyboardEvent(
       ZoomIn();
       return true;
     }
-    if ([chars isEqualToString:@"-"]) {
+    if ([chars isEqualToString:@"-"] || [chars isEqualToString:@"_"]) {
       ZoomOut();
       return true;
     }
@@ -2813,6 +3783,10 @@ bool CleanWindow::PlatformPreHandleKeyboardEvent(
       ZoomIn();
       return true;
     }
+    if ([chars isEqualToString:@"-"] || [chars isEqualToString:@"_"]) {
+      ZoomOut();
+      return true;
+    }
     if (ns_event.keyCode == 51) {  // Cmd+Shift+Delete
       [NSApp sendAction:@selector(clearBrowsingData:) to:nil from:nil];
       return true;
@@ -2828,6 +3802,18 @@ bool CleanWindow::PlatformPreHandleKeyboardEvent(
   }
 
   if (mods == (NSEventModifierFlagCommand | NSEventModifierFlagOption)) {
+    if ([chars isEqualToString:@"b"]) {
+      ShowBookmarksManagerWindow(this);
+      return true;
+    }
+    if ([chars isEqualToString:@"i"]) {
+      ShowStorageInspectorWindow(browser_context_, CurrentHost());
+      return true;
+    }
+    if ([chars isEqualToString:@"l"]) {
+      ShowDownloadsWindow(browser_context_);
+      return true;
+    }
     if (ns_event.keyCode == 124) {  // Cmd+Option+Right
       SelectNextTab();
       return true;
@@ -2903,6 +3889,8 @@ bool CleanWindow::PlatformHandleContextMenu(
   }
 
   const GURL page_url = wc->GetVisibleURL();
+  const GURL ref_url =
+      params.frame_url.is_valid() ? params.frame_url : params.page_url;
   CleanPageContextMenuHandler* handler = [[CleanPageContextMenuHandler alloc]
       initWithWindow:this
          webContents:wc
@@ -2910,6 +3898,8 @@ bool CleanWindow::PlatformHandleContextMenu(
              linkURL:params.link_url
               srcURL:params.src_url
              pageURL:page_url
+         referrerURL:ref_url
+      referrerPolicy:params.referrer_policy
                    x:params.x
                    y:params.y];
 
@@ -2936,6 +3926,7 @@ bool CleanWindow::PlatformHandleContextMenu(
     add_item(@"Open Link in Incognito Window", @selector(openLinkIncognito:),
              true);
     add_item(@"Copy Link Address", @selector(copyLinkAddress:), true);
+    add_item(@"Save Link As…", @selector(saveLinkAs:), true);
     add_separator_if_needed();
   }
 
@@ -2946,6 +3937,9 @@ bool CleanWindow::PlatformHandleContextMenu(
     }
     add_item(@"Copy Image", @selector(copyImage:), true);
     add_item(@"Copy Image Address", @selector(copyImageAddress:), true);
+    if (params.src_url.SchemeIsHTTPOrHTTPS()) {
+      add_item(@"Save Image As…", @selector(saveImageAs:), true);
+    }
     add_separator_if_needed();
   }
 

@@ -3,6 +3,7 @@
 
 #include <map>
 #include <string>
+#include <string_view>
 
 #include "base/no_destructor.h"
 #include "base/synchronization/lock.h"
@@ -42,7 +43,12 @@ class CleanSitePermissions {
                    bool off_the_record,
                    bool persist);
 
+  // Private-registry-aware site key (eTLD+1 with lowercase host fallback),
+  // shared across Shield, Storage Inspector, and permission cleanup.
+  static std::string SiteKeyForHost(std::string_view raw_host);
+
   void ClearForHost(const std::string& host, bool off_the_record);
+  void ClearForSite(const std::string& host_or_site, bool off_the_record);
   void ClearAll(bool off_the_record);
 
  private:

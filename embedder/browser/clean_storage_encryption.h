@@ -39,6 +39,14 @@ class CleanStorageEncryption
   CleanStorageEncryption& operator=(const CleanStorageEncryption&) = delete;
   ~CleanStorageEncryption() override;
 
+  enum class Status {
+    kPending,
+    kKeychainActive,
+    kEphemeralActive,
+    kKeychainUnavailable,
+  };
+  static Status CurrentStatus();
+
   mojo::PendingRemote<network::mojom::CookieEncryptionProvider>
   BindCookieEncryptionProvider();
 

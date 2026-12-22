@@ -12,6 +12,7 @@
 #include "traceshield/adblock/clean_adblock_manager.h"
 #include "traceshield/browser/clean_browser_context.h"
 #include "traceshield/browser/clean_pinned_tabs.h"
+#include "traceshield/browser/clean_settings.h"
 #include "traceshield/browser/clean_site_permissions.h"
 #include "traceshield/browser/clean_window.h"
 #include "content/public/common/url_constants.h"
@@ -26,10 +27,19 @@ namespace clean_engine {
 
 namespace {
 
-std::vector<GURL> GetStartupURLs() {
+std::vector<GURL> GetStartupURLs(bool start_incognito) {
   const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
   const base::CommandLine::StringVector& args = cmd->GetArgs();
   if (args.empty()) {
+    if (!start_incognito) {
+      std::string homepage = CleanSettings::Get()->GetHomepageURL();
+      if (!homepage.empty()) {
+        GURL home_url(homepage);
+        if (home_url.is_valid() && home_url.SchemeIsHTTPOrHTTPS()) {
+          return {std::move(home_url)};
+        }
+      }
+    }
     // Clean default — NEVER phones home to Google or any remote server.
     return {GURL(url::kAboutBlankURL)};
   }
@@ -115,7 +125,7 @@ int CleanBrowserMainParts::PreMainMessageLoopRun() {
     }
     win->SelectTab(0);
   } else {
-    std::vector<GURL> urls = GetStartupURLs();
+    std::vector<GURL> urls = GetStartupURLs(start_incognito);
     CleanWindow* win = CleanWindow::CreateNewWindow(initial_ctx, urls[0],
                                                     nullptr, gfx::Size());
     for (size_t i = 1; i < urls.size(); ++i) {
